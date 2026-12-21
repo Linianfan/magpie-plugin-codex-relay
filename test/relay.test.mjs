@@ -2247,9 +2247,10 @@ test('P2: publish metadata, DATA_DIR default, clean package tree, and no private
   assert.equal(testContent.includes(privateToken), false, 'private reference found in test/relay.test.mjs');
 });
 
-test('P3: page/boot.js probes target with no-cors so host frame redirects instead of failing on navigation_only', () => {
+test('P3: page/boot.js redirects without fetch so Magpie sandbox CSP cannot block it', () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   const boot = readFileSync(join(root, 'page', 'boot.js'), 'utf8');
-  assert.match(boot, /mode:\s*["']no-cors["']/);
-  assert.equal(/new URL\(["']health["']/.test(boot), false);
+  assert.equal(/\bfetch\s*\(/.test(boot), false);
+  assert.match(boot, /location\.replace\(target\)/);
+  assert.match(boot, /setTimeout\(/);
 });
