@@ -1,0 +1,80 @@
+{
+  "name": "magpie-plugin-codex-relay",
+  "version": "0.1.0",
+  "description": "Codex account-pool relay for Magpie with live optical-fiber telemetry, auto-downgrade detection, audio-downgrade isolation & 48h rest pool / Magpie 本地 Codex 号池中转插件：常驻光纤流量监控、自动测降智、音频降智即时拦截与 48 小时静置隔离",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "relay-entry.mjs",
+    "service.mjs",
+    "dashboard.html",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "page/index.html",
+    "page/boot.js",
+    "page/icon.svg",
+    "page/anime.umd.js",
+    "relay/config.mjs",
+    "relay/dashboard.html",
+    "relay/evaluate.mjs",
+    "relay/evidence.mjs",
+    "relay/pool.mjs",
+    "relay/protocol.mjs",
+    "relay/reports.mjs",
+    "relay/rest.mjs",
+    "relay/server.mjs",
+    "relay/suite.mjs"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "codex",
+    "relay",
+    "pool",
+    "opencode",
+    "opencode-plugin"
+  ],
+  "license": "MIT",
+  "author": "Linianfan",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Linianfan/magpie-plugin-codex-relay.git"
+  },
+  "homepage": "https://github.com/Linianfan/magpie-plugin-codex-relay#readme",
+  "bugs": {
+    "url": "https://github.com/Linianfan/magpie-plugin-codex-relay/issues"
+  },
+  "scripts": {
+    "test": "node --test test/relay.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "engines": {
+    "magpie": ">=0.1.6654"
+  },
+  "magpie": {
+    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%235b5ce2'/%3E%3Cpath d='M17 32h30M32 17v30' stroke='white' stroke-width='6' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='21' fill='none' stroke='white' stroke-width='3' opacity='.7'/%3E%3C/svg%3E",
+    "page": {
+      "title": "Codex Relay",
+      "titles": {
+        "zh": "Codex 中转",
+        "zh-TW": "Codex 中轉",
+        "ja": "Codex Relay"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 43726,
+        "option": "pagePort"
+      }
+    },
+    "options": {
+      "pagePort": 43726
+    }
+  }
+}
