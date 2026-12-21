@@ -2246,3 +2246,10 @@ test('P2: publish metadata, DATA_DIR default, clean package tree, and no private
   const testContent = readFileSync(fileURLToPath(import.meta.url), 'utf8').toLowerCase();
   assert.equal(testContent.includes(privateToken), false, 'private reference found in test/relay.test.mjs');
 });
+
+test('P3: page/boot.js probes target with no-cors so host frame redirects instead of failing on navigation_only', () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const boot = readFileSync(join(root, 'page', 'boot.js'), 'utf8');
+  assert.match(boot, /mode:\s*["']no-cors["']/);
+  assert.equal(/new URL\(["']health["']/.test(boot), false);
+});

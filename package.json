@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-codex-relay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Codex account-pool relay for Magpie with live optical-fiber telemetry, auto-downgrade detection, audio-downgrade isolation & 48h rest pool / Magpie 本地 Codex 号池中转插件：常驻光纤流量监控、自动测降智、音频降智即时拦截与 48 小时静置隔离",
   "type": "module",
   "main": "./index.mjs",

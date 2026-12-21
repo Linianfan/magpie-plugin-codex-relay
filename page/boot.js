@@ -12,13 +12,12 @@
     }
   } catch {}
   const target = service || fallback
-  const healthUrl = new URL("health", target).toString()
   try {
-    const res = await fetch(healthUrl, { cache: "no-store", signal: AbortSignal.timeout(2000) })
-    if (res.ok || res.status === 503) {
-      location.replace(target)
-      return
-    }
+    // Use no-cors reachability probe so cross-origin host frames (e.g. :3430 or sandboxed null origin)
+    // do not fail on service.mjs's strict navigation_only / non-CORS policy when the server is alive.
+    await fetch(target, { mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(2000) })
+    location.replace(target)
+    return
   } catch {}
   const text = document.querySelector("p")
   if (text) {

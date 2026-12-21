@@ -6,6 +6,7 @@ import { Pool } from "./relay/pool.mjs"
 
 const port = RELAY_PORT
 let running
+let takeoverTimer
 
 async function relayAlreadyRunning() {
   try {
@@ -20,7 +21,19 @@ async function relayAlreadyRunning() {
 }
 
 export async function ensureLocalRelay(options = {}) {
-  if (running?.server?.listening || await relayAlreadyRunning()) return
+  if (running?.server?.listening) return
+  if (await relayAlreadyRunning()) {
+    // During plugin reload, the previous host process may exit shortly after the new one loads.
+    // Re-check once after a brief grace period so this host takes over :3426 automatically.
+    if (!takeoverTimer) {
+      takeoverTimer = setTimeout(() => {
+        takeoverTimer = undefined
+        ensureLocalRelay(options).catch(() => {})
+      }, 3000)
+      takeoverTimer.unref?.()
+    }
+    return
+  }
   const dataDir = typeof options.dataDir === "string" && options.dataDir ? options.dataDir : DATA_DIR
   const cooldown = join(dataDir, "cooldown.json")
   let restored = {}
