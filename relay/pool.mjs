@@ -40,13 +40,19 @@ export function deduplicateCodexCards(cards) {
   return quotas;
 }
 
+function quotaUsage(a) {
+  if (Number.isFinite(a.short)) return a.short;
+  if (Number.isFinite(a.week)) return a.week;
+  return Number.isFinite(a.used) ? a.used : null;
+}
+
 export function snapshot(accounts, cards, now) {
   const quotas = cards instanceof Map ? cards : deduplicateCodexCards(cards);
   const list = [];
   for (const a of accounts) {
     if (a.provider !== 'codex' || a.kind !== 'account' || !/^codex\/[!-~]+$/.test(a.pin)) continue;
     const q = quotas.get(normalize(a.user));
-    const windows = q?.windows || [];
+    const windows = Array.isArray(q?.windows) ? q.windows.map(w => w ?? {}) : [];
     const short = windows.find(w => w.name === '5 hours');
     const week = windows.find(w => w.name === '7 days');
     const readAt = Date.parse(q?.readAt) || 0;
@@ -54,7 +60,7 @@ export function snapshot(accounts, cards, now) {
     if (a.on !== true) reason = 'off';
     else if (/token_revoked|sign-in has expired|invalidated oauth|sign in again/i.test(String(q?.error || q?.readError || ''))) reason = 'login';
     else if (q?.held || windows.some(w => w.used >= 100)) reason = 'quota';
-    else if (!q || !short || !week || windows.some(w => !Number.isFinite(w.used) || w.used < 0)
+    else if (!q || q.error || q.readError || !windows.length || windows.some(w => !Number.isFinite(w.used) || w.used < 0)
       || readAt < now - QUOTA_AGE) reason = 'unknown';
     list.push({
       id: idOf(a.pin), pin: a.pin, user: a.user, email: emailOf(a.user), enabled: a.on === true,
@@ -202,11 +208,12 @@ export class Pool {
   state(a, model='gpt-6.3-astra') {
     if (this.isRested?.(a)) return 'off';
     if (a.reason) return a.reason;
-    if (this.now() - a.readAt >= QUOTA_AGE) return 'unknown';
+    if (this.now() - a.readAt > QUOTA_AGE) return 'unknown';
     if (this.delay(a.id)) return 'cooling';
     if (this.metrics.get(a.id).active) return 'busy';
-    if (Number.isFinite(a.short) && a.short >= HARD_LIMIT) return 'hard_protected';
-    if (Number.isFinite(a.short) && a.short >= SOFT_LIMIT) return 'protected';
+    const usage = quotaUsage(a);
+    if (usage >= HARD_LIMIT) return 'hard_protected';
+    if (usage >= SOFT_LIMIT) return 'protected';
     if (this.delay('all')) return 'paused';
     if (this.qualityState(a.id,model)==='quarantined') return 'quarantined';
     return 'ready';
@@ -224,10 +231,11 @@ export class Pool {
       a.id !== job.exclude &&
       (!parent || a.id === parent));
     if (!candidates.length) throw problem(503,parent?'response_owner_unavailable':'no_matching_account');
-    const allowed = candidates.filter(a =>
-      ['ready','busy'].includes(this.state(a,job.model)) &&
-      Number.isFinite(a.short) &&
-      a.short < (job.evaluation ? WARNING_LIMIT : SOFT_LIMIT));
+    const allowed = candidates.filter(a => {
+      const usage = quotaUsage(a);
+      return ['ready','busy'].includes(this.state(a,job.model)) &&
+        Number.isFinite(usage) && usage < (job.evaluation ? WARNING_LIMIT : SOFT_LIMIT);
+    });
     if (!allowed.length) {
       const held=candidates.filter(a=>this.state(a,job.model)==='quarantined');
       if (held.length) throw problem(503,'model_identity_hold',Math.max(1,Math.ceil(Math.min(...held.map(a=>this.evidence(a.id,job.model).until-this.now()))/1000)));

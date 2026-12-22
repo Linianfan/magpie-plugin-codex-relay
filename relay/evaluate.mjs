@@ -80,14 +80,15 @@ export async function evaluateResponse(response,task,job) {
 }
 
 async function waitForCapacity() {
+  const usage = item => item.short ?? item.week ?? 100;
   for (let attempt=0;attempt<18;attempt++) {
     const response=await fetch(`http://127.0.0.1:${RELAY_PORT}/stats`,{redirect:'error',signal:AbortSignal.timeout(4000)});
     if (!response.ok) return 'unavailable';
     const info=await response.json();
     if (!info.healthy || info.service!=='magpie-relay') return 'unavailable';
     if (info.backoff) return 'backoff';
-    if (!info.waiting && info.accounts.some(item=>item.state==='ready' && item.short<80)) return '';
-    if (!info.accounts.some(item=>item.state==='busy' && item.short<80)) return 'no_capacity';
+    if (!info.waiting && info.accounts.some(item=>item.state==='ready' && usage(item)<80)) return '';
+    if (!info.accounts.some(item=>item.state==='busy' && usage(item)<80)) return 'no_capacity';
     await sleep(2500);
   }
   return 'busy';

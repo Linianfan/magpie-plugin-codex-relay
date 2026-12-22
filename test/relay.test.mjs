@@ -1654,6 +1654,86 @@ test('P1-6: one empty snapshot preserves cooldown and rest, two confirm departur
   });
 });
 
+test('SW-1: weekly-only quotas govern allocation and protection, with 5h taking precedence', () => {
+  const now = 1_700_000_000_000;
+  const user = 'weekly@example.org';
+  const account = makeAccount({ user, pin: 'codex/weekly' });
+  const job = { model: 'gpt-6.3-astra' };
+  for (const [used, expected, name = '7 days', short] of [
+    [1, 'ready'], [79, 'ready'], [80, 'ready'], [84, 'ready'],
+    [85, 'protected'], [95, 'hard_protected'], [100, 'quota'],
+    [90, 'ready', '7 days', 25], [100, 'quota', '7 days', 25],
+    [1, 'ready', '5 hours'], [1, 'ready', '24 hours'], [85, 'protected', '24 hours'],
+  ]) {
+    const pool = new Pool({ now: () => now });
+    const card = makeCard({ user, readAt: now, short, week: used });
+    if (short === undefined) {
+      card.plan = 'self_serve_business_prolite';
+      card.windows = [{ name, used }];
+    }
+    pool.replace([account], [card]);
+    const [entry] = pool.entries.values();
+    assert.equal(pool.state(entry), expected, JSON.stringify(card.windows));
+    if (expected !== 'ready') {
+      assert.throws(() => pool.pick(job), { code: 'quota_protection_wait' });
+      continue;
+    }
+    if ((short ?? used) >= 80) {
+      assert.throws(() => pool.pick({ ...job, evaluation: true }), { code: 'quota_protection_wait' });
+    } else {
+      const evaluated = pool.pick({ ...job, evaluation: true });
+      assert.equal(evaluated.user, user);
+      pool.release(evaluated, { status: 200 });
+    }
+    assert.equal(pool.pick(job).user, user);
+  }
+});
+
+test('SW-2: missing, malformed, failed and stale quotas stay unknown', () => {
+  const now = 1_700_000_000_000;
+  const user = 'invalid@example.org';
+  const account = makeAccount({ user, pin: 'codex/invalid' });
+  const pool = new Pool({ now: () => now });
+  const card = makeCard({ user, readAt: now });
+  const boundary = now - 30 * 60_000;
+  for (const patch of [
+    null, { windows: [] }, { error: 'timeout' }, { readError: 'timeout' },
+    { readAt: 'invalid' }, { readAt: new Date(boundary - 1).toISOString() },
+    ...[NaN, -Infinity, -1, null, '1'].map(used => ({ windows: [...card.windows, { name: 'extra', used }] })),
+  ]) {
+    pool.replace([account], patch ? [{ ...card, ...patch }] : []);
+    assert.equal(pool.state([...pool.entries.values()][0]), 'unknown');
+    assert.throws(() => pool.pick({ model: 'gpt-6.3-astra' }), { code: 'quota_read_unavailable' });
+  }
+  pool.replace([account], [makeCard({ user, readAt: boundary })]);
+  assert.equal(pool.state([...pool.entries.values()][0]), 'ready');
+});
+
+test('SW-3: weekly-only cards render, allow evaluation and suppress expected isolation noise', async () => {
+  await withDashboard('mock-page', async ({ get, stats, tick }) => {
+    const account = { id: 'abcdef', state: 'ready', short: null, week: 1 };
+    Object.assign(stats, { accounts: [account], restIsolated: true, restUnisolatedUsers: [],
+      restBlockedQuotaCount: 2, quotaErrors: 0, available: 1, ready: 1 });
+    get('filter').value = 'enabled';
+    const item = { dataset: { id: account.id }, querySelector: () => ({}) };
+    get('pool').children.push(item);
+    await tick();
+    assert.match(item.innerHTML, /5 小时.*无此窗.*7 天.*>1%/);
+    assert.doesNotMatch(item.innerHTML, /额度未知|预警/);
+    assert.equal(get('run').disabled, false);
+    assert.equal(get('note').textContent, '');
+    account.week = 80;
+    get('filter').value = 'attention';
+    await tick();
+    assert.match(item.innerHTML, /预警/);
+    assert.equal(get('run').disabled, true);
+    assert.match(get('note').textContent, /1 个号达到 80% 预警/);
+    stats.quotaErrors = 1;
+    await tick();
+    assert.match(get('note').textContent, /1 个活跃账号额度刷新异常/);
+  });
+});
+
 test('M1: both dashboard copies have identical SHA-256 digests', () => {
   const digest = path => createHash('sha256').update(readFileSync(new URL(path, import.meta.url))).digest('hex');
   assert.equal(digest('../dashboard.html'), digest('../relay/dashboard.html'));

@@ -214,7 +214,7 @@ main>section:not([hidden]){animation:panelEnter .26s ease-out}
  <div class="panel"><div class="head"><h2>模型字段与推理档位</h2></div><div class="pad muted">仅统计有效响应。字段相符仅说明网关报告一致。明确冲突、缓冲标记和缺失字段都不能单独证明能力下降。30 分钟内连续 3 次报告同一模型错配才暂停该账号对此模型的新分配 60 分钟。登录和额度受限单独处理。</div></div>
 </section>
 <footer><span id="relayFoot">127.0.0.1:3426 → Magpie 3425　·　每号单并发</span><span id="audio"></span></footer>
-<div id="confirm" class="panel pad" role="group" aria-label="确认评测" hidden><h2>确认运行 6 项评测</h2><p>将通过中转使用 high 档，最多发 6 个真实请求并消耗额度。测试会等待空闲账号，5 小时已用达到 80% 的账号不参加。不会发送历史对话。</p><div class="row"><button id="cancel">取消</button><button id="accept" class="primary">确认运行</button></div></div>
+<div id="confirm" class="panel pad" role="group" aria-label="确认评测" hidden><h2>确认运行 6 项评测</h2><p>将通过中转使用 high 档，最多发 6 个真实请求并消耗额度。测试会等待空闲账号，已用额度达到 80% 的账号不参加（优先看 5 小时，其次看 7 天）。不会发送历史对话。</p><div class="row"><button id="cancel">取消</button><button id="accept" class="primary">确认运行</button></div></div>
 </main>
 <script async src="./anime.umd.js"></script>
 <script>
@@ -245,9 +245,16 @@ function motion(nodes,params){
 function setText(element,value){if(element.textContent!==value)element.textContent=value}
 function clock(t){return fmt(t)}
 function setHealth(label,kind){setText($('health'),label);$('health').className='pill '+kind}
-function bar(label,value,kind,warning,high){
+function quotaMetric(a){
+ return Number.isFinite(a.short)?a.short:(Number.isFinite(a.week)?a.week:null);
+}
+function quotaWarning(a,warning,soft){
+ const metric=quotaMetric(a);
+ return metric!==null && metric>=warning && metric<soft;
+}
+function bar(label,value,kind,warning,high,missing='—'){
  const width=Number.isFinite(value)?Math.min(100,Math.max(value,0)):0;
- return '<div class="bar '+kind+(width>=high?' full':width>=warning?' hot':'')+'"><span>'+label+'</span><div class="track"><i style="width:'+width+'%"></i></div><b>'+(value==null?'—':width+'%')+'</b></div>';
+ return '<div class="bar '+kind+(width>=high?' full':width>=warning?' hot':'')+'"><span>'+label+'</span><div class="track"><i style="width:'+width+'%"></i></div><b>'+(value==null?missing:width+'%')+'</b></div>';
 }
 function details(e){
  if(!e)return '尚无可核对的响应。';
@@ -439,6 +446,7 @@ if(typeof ResizeObserver==='function'){
 }
 
 function drawAccounts(s){
+ const warning=s.warningLimit??80,soft=s.softLimit??85;
  const mode=$('filter').value,container=$('pool'),active=s.accounts.filter(a=>a.state!=='off');
  const filtered=s.accounts.filter(a=>{
   if(mode==='enabled')return a.state!=='off';
@@ -446,7 +454,7 @@ function drawAccounts(s){
   if(mode==='protected')return ['protected','hard_protected'].includes(a.state);
   if(mode==='hold')return ['review','quarantined','recheck'].includes(a.quality);
   if(mode==='luna')return Boolean(a.lunaMarked);
-  if(mode==='attention')return a.state!=='off' && (!['ready','busy'].includes(a.state) || a.short>=80 || ['review','recheck','quarantined'].includes(a.quality));
+  if(mode==='attention')return a.state!=='off' && (!['ready','busy'].includes(a.state) || (quotaMetric(a)??-1)>=warning || ['review','recheck','quarantined'].includes(a.quality));
   return a.state===mode;
  });
  setText($('pool-count'),active.length+' 个启用 · '+(s.accounts.length-active.length)+' 个停用 · 显示 '+filtered.length+' 个');
@@ -466,8 +474,8 @@ function drawAccounts(s){
    const stateKind=['busy','ready'].includes(a.state)?a.state:a.state==='off'?'':['login','quarantined'].includes(a.state)?'bad':'warn';
    const qualityKind=a.quality==='consistent'?'good':a.quality==='quarantined'?'bad':['review','recheck'].includes(a.quality)?'warn':'';
    const until=a.state==='quota'?a.reset:a.state==='quarantined'?a.qualityUntil:a.state==='cooling'?a.until:0;
-    item.innerHTML='<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div><div class="row">'+(a.lunaMarked?pill('Luna 降智','bad'):'')+(a.restSince?pill('静置中','warn'):'')+(a.short>=80 && a.short<85?pill('预警','warn'):'')+pill(labels[a.state]||'待确认',stateKind)+'</div></div>'+
-   bar('5 小时',a.short,'',s.warningLimit??80,s.softLimit??85)+bar('7 天',a.week,'week',90,100)+
+    item.innerHTML='<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div><div class="row">'+(a.lunaMarked?pill('Luna 降智','bad'):'')+(a.restSince?pill('静置中','warn'):'')+(quotaWarning(a,warning,soft)?pill('预警','warn'):'')+pill(labels[a.state]||'待确认',stateKind)+'</div></div>'+
+   bar('5 小时',a.short,'',warning,soft,a.short===null&&Number.isFinite(a.week)?'无此窗':'—')+bar('7 天',a.week,'week',90,100)+
    '<div class="numbers">'+[['分配',a.assigned],['成功 / 失败',a.ok+' / '+a.errors],['复用',a.sticky],['均耗时',duration(a.latency)]].map(([k,v])=>'<span>'+k+'<b>'+escapeText(v)+'</b></span>').join('')+'</div>'+
    '<div class="row quality">'+pill(qualities[a.quality]||'待更新',qualityKind)+'<small>有效 '+num(a.qualitySamples)+' · 缺失 '+num(a.missing)+' · 错配 '+num(a.modelMismatch)+'</small></div>'+
    (until>s.now?'<small>预计恢复 '+fmt(until,true)+'</small>':'')+
@@ -713,9 +721,10 @@ function render(s){
   renderRest(s);
   renderTests(s);
  const rows=s.accounts,active=sum(rows,'active'),ok=sum(rows,'ok'),failed=sum(rows,'errors'),enabled=rows.filter(x=>x.state!=='off');
- const alerts=enabled.filter(a=>a.short>=80&&a.short<85).length;
+ const warning=s.warningLimit??80,soft=s.softLimit??85;
+ const alerts=enabled.filter(a=>quotaWarning(a,warning,soft)).length;
  const held=enabled.filter(a=>a.state==='quarantined').length;
- const allowed=enabled.filter(a=>a.state==='ready'&&a.short<80).length;
+ const allowed=enabled.filter(a=>a.state==='ready'&&(quotaMetric(a)??100)<warning).length;
  setHealth(!s.healthy?'同步失败':s.backoff?'上游退避':s.ready?'调度在线':active?'处理中':'暂无空闲账号',!s.healthy?'bad':s.backoff?'warn':s.ready?'ready online':active?'blue':'warn');
  setText($('updated'),clock(s.now));
  setText($('sync'),'号池同步 '+clock(s.synced)+' · 15 秒');
@@ -727,8 +736,7 @@ function render(s){
   syncError?'静置池代理隔离同步异常：'+(s.restProxySyncError||'请检查 Magpie 面板鉴权或账号停用状态')+'。':'',
   s.evidenceVersion!==2?'服务尚未启用新版观测。':'',
   s.quotaErrors?s.quotaErrors+' 个活跃账号额度刷新异常。':'',
-  s.restBlockedQuotaCount?s.restBlockedQuotaCount+' 个静置或隔离账号额度刷新异常。':'',
-  alerts?alerts+' 个号达到 80% 预警。':'',
+  alerts?alerts+' 个号达到 '+warning+'% 预警。':'',
   held?held+' 个号因连续错配暂停分配。':'',
   s.backoff?'退避至 '+clock(s.now+s.backoff)+'。':'',
   s.persistenceError?'本地记录暂时无法写入。':''
@@ -741,7 +749,7 @@ function render(s){
    values.forEach((v,i)=>setText(summary.children[i].querySelector('strong'),String(v)));
    setText(summary.children[3].querySelector('.hint'),'本次启动 · 已取消 '+sum(rows,'cancelled'));
    summary.querySelector('.fill').setAttribute('stroke-dasharray',Math.round(100*Math.min(1,s.available/Math.max(1,enabled.length)))+' 100');
-  }else summary.innerHTML=card('空闲 / 启用',s.available+' / '+enabled.length,'5 小时已用 ≥ 85% 暂停',s.available/Math.max(1,enabled.length))+
+  }else summary.innerHTML=card('空闲 / 启用',s.available+' / '+enabled.length,'已用 ≥ 85% 暂停（优先看 5 小时）',s.available/Math.max(1,enabled.length))+
    card('正在处理',active,'仅统计本机中转')+card('排队等待',s.waiting,'上限 32 · 最长 60 秒')+
    card('成功 / 失败',ok+' / '+failed,'本次启动 · 已取消 '+sum(rows,'cancelled'));
   lastSummary=summaryKey;
