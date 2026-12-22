@@ -3,15 +3,19 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { once } from 'node:events';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { reports } from './reports.mjs';
-import { runSuite } from './evaluate.mjs';
+import { reports, evaluationLock } from './reports.mjs';
+import { startSuite } from './evaluate.mjs';
 import { RELAY_PORT, DATA_DIR } from './config.mjs';
 import { Pool, problem, deduplicateCodexCards } from './pool.mjs';
-import { getBody, prepare, Monitor } from './protocol.mjs';
-import { RestRegistry, idOf, emailOf, emailKeyOf, normalize, topModelOf, hasFullSamples, decideRoundTopModel } from './rest.mjs';
+import { getBody, prepare, Monitor, isEventStream } from './protocol.mjs';
+import { RestRegistry, restIdentities, idOf, emailOf, emailKeyOf, normalize, topModelOf, hasFullSamples, decideRoundTopModel, isLoginRevokedSignal, REVOKED_REST_MS } from './rest.mjs';
 
 export { RELAY_PORT };
 const magpieTimeoutMs = 8000;
+const magpieQuotaRefreshTimeoutMs = 10000;
+const retryBufferLimit = 1024 * 1024;
+const adminBodyLimit = 64 * 1024;
+const adminBudget = 16 * adminBodyLimit;
 const timedOut = error => error?.name === 'TimeoutError' || error?.name === 'AbortError';
 export const REST_BLACKHOLE_PROXY = process.env.CODEX_RELAY_REST_PROXY || 'http://127.0.0.1:9';
 const methods = new Set(['POST /v1/responses','POST /v1/chat/completions','POST /v1/responses/compact','GET /v1/models']);
@@ -25,14 +29,20 @@ const defaultContinuationFile = join(DATA_DIR, 'continuations.json');
 const jobTimeoutMs = 20 * 60000;
 const roundTimeoutMs = 45 * 60000;
 const isPendingJob = test => test.state === 'running' || test.state === 'queued';
-const hop = ['connection','keep-alive','transfer-encoding','proxy-authenticate','proxy-authorization','te','trailer','upgrade','host','cookie','set-cookie','x-magpie-account','x-relay-evaluation','forwarded','x-forwarded-for'];
+const hop = ['connection','keep-alive','transfer-encoding','proxy-authenticate','proxy-authorization','te','trailer','upgrade','host','cookie','set-cookie','chatgpt-account-id','x-magpie-account','x-relay-evaluation','forwarded','x-forwarded-for'];
 
-function readTestsFile(testsFile) {
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function loadState(file, name, validate) {
   try {
-    const data = JSON.parse(readFileSync(testsFile, 'utf8'));
-    return Array.isArray(data?.tests) ? data.tests : [];
-  } catch {
-    return [];
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file)));
+    if (!isRecord(value) || !validate(value)) throw new Error('invalid_state');
+    return { value, error: '' };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { error: '' };
+    const code = error.code || 'invalid_state';
+    console.error('Could not load', name, code);
+    return { error: name + '_load_failed:' + code };
   }
 }
 
@@ -41,14 +51,6 @@ function writeJsonAtomic(file, data) {
   const temp = `${file}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(data));
   renameSync(temp, file);
-}
-
-function writeTestsFile(tests, testsFile) {
-  try {
-    writeJsonAtomic(testsFile, {version: 1, tests});
-  } catch (error) {
-    console.error('Could not save fingerprint tests', error?.code || error?.message || error);
-  }
 }
 
 async function getMagpieWebCookie({ configDir = defaultMagpieConfigDir, webPort = magpieWebPort, fetchImpl = fetch } = {}) {
@@ -69,6 +71,20 @@ async function getMagpieWebCookie({ configDir = defaultMagpieConfigDir, webPort 
   const cookie = rawCookies.map(value => value.split(';')[0]).join('; ');
   if (!cookie) throw problem(503, 'magpie_web_auth_failed');
   return cookie;
+}
+
+export async function refreshMagpieAccountQuota(account, { configDir = defaultMagpieConfigDir, webPort = magpieWebPort, fetchImpl = fetch } = {}) {
+  if (!account?.user) throw problem(400, 'missing_account_user');
+  const cookie = await getMagpieWebCookie({ configDir, webPort, fetchImpl });
+  const response = await fetchImpl('http://127.0.0.1:' + webPort + '/api/usage/quotas/refresh?provider=codex&user=' + encodeURIComponent(account.user), {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'content-type': 'application/json', cookie },
+    body: '{}',
+    signal: AbortSignal.timeout(magpieQuotaRefreshTimeoutMs)
+  });
+  if (!response.ok) throw problem(503, 'magpie_quota_refresh_failed');
+  return true;
 }
 
 async function magpieAccountPost(path, body) {
@@ -119,18 +135,30 @@ export function computeRestAccountProxies(existingAccountProxies, restUsers, bla
 }
 
 export async function syncMagpieRestProxies(restUsers, { configDir = defaultMagpieConfigDir, webPort = magpieWebPort, blackholeProxy = REST_BLACKHOLE_PROXY, fetchImpl = fetch } = {}) {
-  let providersData;
-  try {
-    providersData = JSON.parse(readFileSync(join(configDir, 'providers.json'), 'utf8'));
-  } catch {
-    throw problem(503, 'magpie_providers_config_unavailable');
-  }
-  const list = Array.isArray(providersData) ? providersData : providersData?.providers;
-  const codex = Array.isArray(list) ? list.find(item => item?.id === 'codex') : null;
-  if (!codex) throw problem(503, 'magpie_codex_provider_missing');
-  const { next, changed, isolatedUsers, unisolatedUsers } = computeRestAccountProxies(codex.accountProxies, restUsers, blackholeProxy);
-  if (!changed) return { changed: false, isolatedUsers, unisolatedUsers };
   const cookie = await getMagpieWebCookie({ configDir, webPort, fetchImpl });
+  function readProvider() {
+    let data;
+    try {
+      data = JSON.parse(readFileSync(join(configDir, 'providers.json'), 'utf8'));
+    } catch {
+      throw problem(503, 'magpie_providers_config_unavailable');
+    }
+    const list = Array.isArray(data) ? data : data?.providers;
+    const codex = Array.isArray(list) ? list.find(item => item?.id === 'codex') : null;
+    if (!codex) throw problem(503, 'magpie_codex_provider_missing');
+    return codex;
+  }
+  let codex = readProvider();
+  let plan = computeRestAccountProxies(codex.accountProxies, restUsers, blackholeProxy);
+  if (plan.changed) {
+    const latest = readProvider();
+    if (JSON.stringify(latest) !== JSON.stringify(codex)) {
+      codex = latest;
+      plan = computeRestAccountProxies(codex.accountProxies, restUsers, blackholeProxy);
+    }
+  }
+  const { next, changed, isolatedUsers, unisolatedUsers } = plan;
+  if (!changed) return { changed, isolatedUsers, unisolatedUsers };
   const payload = { ...codex, accountProxies: next };
   delete payload.edited;
   const response = await fetchImpl('http://127.0.0.1:' + webPort + '/api/provider/save', {
@@ -169,7 +197,7 @@ function json(res, status, data, wait = 0) {
   res.end(JSON.stringify(data));
 }
 
-async function forward(req,res,port,route,prepared,pool,signal,onAudioUnsupported) {
+async function forward(req,res,port,route,prepared,pool,signal,onAudioUnsupported,onRevoked) {
   const {job,raw,responseKey} = prepared;
   const evaluation = Boolean(req.headers['x-relay-evaluation']);
   const schedule = job && (job.model.startsWith('codex/') || pool.canHandle(job.model));
@@ -184,6 +212,9 @@ async function forward(req,res,port,route,prepared,pool,signal,onAudioUnsupporte
     let monitor;
     try {
       const headers = headersOf(req.headers);
+      delete headers['chatgpt-account-id'];
+      delete headers.cookie;
+      if (lease && (!lease.affinity || attempt > 0)) delete headers['x-codex-turn-state'];
       headers['accept-encoding'] = 'identity';
       delete headers['content-encoding'];
       delete headers['content-length'];
@@ -196,19 +227,39 @@ async function forward(req,res,port,route,prepared,pool,signal,onAudioUnsupporte
       upstream.end(raw);
       const [source] = await answer;
       const out = headersOf(source.headers);
-      const stream = /text\/event-stream/i.test(out['content-type'] || '');
+      const stream = isEventStream(out['content-type']);
       monitor = new Monitor(source.statusCode,out,stream);
+      async function writePart(part) {
+        if (!res.write(part)) {
+          await once(res, 'drain', { signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]) });
+        }
+      }
 
       if (lease && attempt===0 && !job.previous && !evaluation && source.statusCode===529 &&
           !monitor.result.retryMs && !stream && pool.entries.size>1) {
         const parts=[];
+        let buffered = 0;
         for await (const part of source) {
-          parts.push(part);
           monitor.write(part);
+          if (!res.headersSent && buffered + part.length <= retryBufferLimit) {
+            parts.push(part);
+            buffered += part.length;
+            continue;
+          }
+          if (!res.headersSent) {
+            res.writeHead(source.statusCode,out);
+            for (const saved of parts) await writePart(saved);
+            parts.length = 0;
+          }
+          await writePart(part);
         }
         result=monitor.finish();
+        if (res.headersSent) {
+          res.end();
+          return;
+        }
         const alternative=[...pool.entries.values()].some(entry=>entry.id!==lease.id &&
-          entry.models.has(job.model.slice(6)) && pool.state(entry,job.model)==='ready');
+          pool.supportsModel(entry, job.model) && pool.state(entry,job.model)==='ready');
         if (!result.retryMs && alternative && result.status===529) {
           exclude=lease.id;
           continue;
@@ -217,11 +268,11 @@ async function forward(req,res,port,route,prepared,pool,signal,onAudioUnsupporte
         res.end(Buffer.concat(parts));
         return;
       }
-      if (lease) out['x-relay-slot'] = lease.id.slice(0,6);
+      if (lease) out['x-relay-slot'] = evaluation ? lease.id : lease.id.slice(0,6);
       res.writeHead(source.statusCode,out);
       for await (const part of source) {
         if (lease) monitor.write(part);
-        if (!res.write(part)) await once(res,'drain',{signal});
+        await writePart(part);
       }
       result = monitor.finish();
       res.end();
@@ -232,31 +283,21 @@ async function forward(req,res,port,route,prepared,pool,signal,onAudioUnsupporte
       upstream?.destroy();
       throw err;
     } finally {
-      if (lease && !lease.released) pool.release(lease,{...result,response:responseKey(result.response),quality:result.quality});
-      if (lease && result.audioUnsupported === true && ['codex/gpt-6.3-astra','gpt-6.3-astra'].includes(job?.model)) {
+      if (lease && job.hasAudio === true && result.audioUnsupported === true &&
+          ['codex/gpt-6.3-astra','gpt-6.3-astra'].includes(job.model)) {
         onAudioUnsupported?.(lease, result);
       }
+      if (lease && result.status === 401 && result.revokedLogin === true) onRevoked?.(lease, result);
+      if (lease && !lease.released) pool.release(lease,{...result,response:responseKey(result.response),quality:result.quality});
     }
   }
 }
 
 const defaultAutoTestFile = process.env.MAGPIE_RELAY_AUTO_TEST_FILE || join(DATA_DIR, 'auto-test.json');
-function readAutoTestSetting(file = defaultAutoTestFile) {
-  try {
-    const data = JSON.parse(readFileSync(file, 'utf8'));
-    if (typeof data?.enabled === 'boolean') return data.enabled;
-  } catch {}
-  return process.env.CODEX_RELAY_AUTO_TEST !== '0';
-}
-function writeAutoTestSetting(enabled, file = defaultAutoTestFile) {
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    const temp = `${file}.${process.pid}.tmp`;
-    writeFileSync(temp, JSON.stringify({ enabled: Boolean(enabled), updatedAt: new Date().toISOString() }));
-    renameSync(temp, file);
-  } catch (error) {
-    console.error('Could not save auto-test setting', error?.code || error?.message || error);
-  }
+function validCooldown(data) {
+  return Object.entries(data).every(([key, value]) =>
+    key === '__hours' || key === '__evidenceV2' ? isRecord(value) :
+      /^(all|[0-9a-f]{12})$/.test(key) && Number.isFinite(value));
 }
 function readInitialIsolatedUsers(configDir = defaultMagpieConfigDir, blackholeProxy = REST_BLACKHOLE_PROXY) {
   try {
@@ -278,14 +319,37 @@ const defaultAutoTestIntervalMs = Math.max(
     (Number(process.env.CODEX_RELAY_AUTO_TEST_HOURS) ? Number(process.env.CODEX_RELAY_AUTO_TEST_HOURS) * 60 : 30)
 ) * 60000;
 export function createRelay({
-  port=3425, testsFile=defaultTestsFile, fingerprintPort=defaultFingerprintPort,
-  pool=new Pool(), interval=15000, restInterval=15000, disableAccount=disableMagpieAccount,
-  enableAccount=enableMagpieAccount, syncRestProxies=syncMagpieRestProxies, rest=new RestRegistry(),
+  port=3425, configDir=defaultMagpieConfigDir, fingerprintPort=defaultFingerprintPort,
+  dataDir, cooldownFile=dataDir && join(dataDir, 'cooldown.json'),
+  testsFile=dataDir ? join(dataDir, 'tests.json') : defaultTestsFile,
+  restFile=dataDir ? join(dataDir, 'rest.json') : undefined,
+  pool, interval=15000, restInterval=15000, disableAccount=disableMagpieAccount,
+  enableAccount=enableMagpieAccount, syncRestProxies=syncMagpieRestProxies, rest=new RestRegistry({file: restFile}),
   autoTestEnabled:initialAutoTestEnabled, autoTestIntervalMs=defaultAutoTestIntervalMs,
   autoTestFailCooldownMs=30*60000, autoTestTickMs=30000, continuationDelayMs=5000,
-  continuationFile=defaultContinuationFile, autoTestFile=defaultAutoTestFile, startTestImpl=null, nowImpl=Date.now
+  continuationFile=dataDir ? join(dataDir, 'continuations.json') : defaultContinuationFile,
+  autoTestFile=dataDir ? join(dataDir, 'auto-test.json') : defaultAutoTestFile, startTestImpl=null,
+  refreshAccountQuota=refreshMagpieAccountQuota, fetchImpl=fetch, webPort=magpieWebPort, nowImpl=Date.now
 }={}) {
+  const cooldown = cooldownFile && !pool ? loadState(cooldownFile, 'cooldown', validCooldown) : { error: '' };
+  let cooldownPersistError = '';
+  pool ??= new Pool({
+    now: nowImpl, restored: cooldown.value,
+    save: !cooldownFile || cooldown.error ? null : state => {
+      try {
+        writeJsonAtomic(cooldownFile, state);
+        cooldownPersistError = '';
+      } catch (error) {
+        cooldownPersistError = error.code || 'cooldown_persist_failed';
+        console.error('Could not save cooldowns', cooldownPersistError);
+        return false;
+      }
+    }
+  });
   if (!pool.disableAccount) pool.disableAccount = disableAccount;
+  let closed = false;
+  const lifetime = new AbortController();
+  const internalSignal = ms => AbortSignal.any([lifetime.signal, AbortSignal.timeout(ms)]);
   let refreshing;
   let timer;
   let restTimer;
@@ -295,12 +359,86 @@ export function createRelay({
   const restDisableNext = new Map();
   const restIsolationErrors = new Map();
   const isolatedProxyUsers = new Set(
-    syncRestProxies === syncMagpieRestProxies ? readInitialIsolatedUsers() : []
+    syncRestProxies === syncMagpieRestProxies ? readInitialIsolatedUsers(configDir) : []
   );
   const pendingMarks = new Map();
+  const failedMarks = new Map();
+  const audioVerifyHolds = new Map();
+  const audioVerifyTimers = new Map();
+  function beginIsolation(id) {
+    pendingMarks.set(id, (pendingMarks.get(id) || 0) + 1);
+    pool.markOff(id);
+  }
+  function holdFailedMark(id, user, test, kind = 'luna', diagnosis = null, at = nowImpl()) {
+    const identity = currentAccountIdentity(id, user);
+    failedMarks.set(identity.id, {
+      id: identity.id, user: identity.user, emailKey: emailKeyOf(identity.user), test,
+      kind: kind || 'luna', diagnosis, at,
+      error: rest.lastPersistError || 'rest_persist_failed'
+    });
+    pool.markOff(identity.id);
+    if (test && identity.id !== id) test.isolationPending = { id: identity.id, user: identity.user };
+    return identity.id;
+  }
+  function currentAccountIdentity(id, user, fallback) {
+    const wanted = normalize(user);
+    const exact = lastAccounts.get(id);
+    if (exact && normalize(exact.user) === wanted) return { id, user: exact.user, account: exact };
+    const matches = [...lastAccounts.values()].filter(account => normalize(account?.user) === wanted);
+    if (matches.length === 1) {
+      const account = matches[0];
+      return { id: idOf(account.pin), user: account.user, account };
+    }
+    const account = exact || fallback;
+    return { id, user: account?.user || user, account };
+  }
+  function migrateFailedMarks(identities) {
+    let changed = false;
+    for (const [id, { user }] of identities.byId) {
+      const hold = identities.match(failedMarks, id, normalize(user));
+      if (!hold || (hold.id === id && hold.user === user)) continue;
+      if (hold.id !== id) {
+        failedMarks.delete(hold.id);
+        clearAudioVerifyHold(hold.id);
+        finishMark(hold.id, id);
+        // A rest-only refresh may leave the old pool snapshot in service.
+        pool.markOff(hold.id);
+      }
+      holdFailedMark(id, user, hold.test, hold.kind, hold.diagnosis, hold.at);
+      if (hold.test) {
+        // Preserve the original job target and continuation key in history.
+        hold.test.isolationPending = { id, user };
+        changed = true;
+      }
+    }
+    if (changed) saveTests();
+  }
+  function clearFailedMark(id) {
+    const failed = failedMarks.get(id);
+    if (!failed) return;
+    failedMarks.delete(id);
+    if (failed.test) {
+      delete failed.test.isolationPending;
+      if (failed.test.error === 'rest_persist_failed') failed.test.error = null;
+      clearContinuation(failed.test.id);
+      saveTests();
+    }
+    if (audioVerifyHolds.has(id)) clearAudioVerifyHold(id);
+    finishMark(id);
+  }
+  function finishMark(id, moveTo) {
+    const count = pendingMarks.get(id) - 1;
+    if (count) pendingMarks.set(id, count);
+    else pendingMarks.delete(id);
+    if (moveTo) pendingMarks.set(moveTo, (pendingMarks.get(moveTo) || 0) + 1);
+    else pool.drain();
+  }
   const isRested = pool.isRested?.bind(pool);
   pool.isRested = entry => Boolean(pendingMarks.has(entry.id) || rest.get(entry.id) ||
-    rest.hasUser(entry.user) || isolatedProxyUsers.has(normalize(entry.user)) || isRested?.(entry));
+    rest.hasUser(entry.user) || isolatedProxyUsers.has(normalize(entry.user)) ||
+    audioVerifyHolds.has(entry.id) ||
+    (failedMarks.size && [...failedMarks.values()].some(hold => normalize(hold.user) === normalize(entry.user))) ||
+    isRested?.(entry));
   let proxySyncChain = Promise.resolve();
   let pendingTransaction = null;
   let proxySyncDirty = false;
@@ -310,12 +448,41 @@ export function createRelay({
   let restProxySyncError = '';
   let lastRestSignature = null;
   let lastAccounts = new Map();
-  let tests = readTestsFile(testsFile);
+  const validTests = data => Array.isArray(data.tests) &&
+    data.tests.every(t => isRecord(t) && typeof t.id === 'string' && typeof t.state === 'string');
+  const history = loadState(testsFile, 'tests', validTests);
+  const pendingFile = testsFile + '.pending';
+  const pending = loadState(pendingFile, 'tests_pending', validTests);
+  let tests = pending.value?.tests ?? history.value?.tests ?? [];
+  let testsPersistError = pending.value ? 'tests_persist_failed' : '';
+  let dispatchingTest;
+  const completedJobs = new Set();
+  for (const test of tests) {
+    if (isPendingJob(test)) {
+      if (!test.jobId) test.error = 'fingerprint_job_unconfirmed';
+      pool.reserve(test);
+    } else if (test.jobId) completedJobs.add(test.jobId);
+    if (test.isolationPending && test.roundVerdict?.isLuna && !isClearedTest(test)) {
+      const { id, user } = test.isolationPending.id ? test.isolationPending : test;
+      if (failedMarks.has(id)) continue;
+      beginIsolation(id);
+      holdFailedMark(id, user, test);
+    }
+  }
   let testTimer;
   let testPolling = false;
-  let autoTestEnabled = typeof initialAutoTestEnabled === 'boolean' ? initialAutoTestEnabled : readAutoTestSetting(autoTestFile);
+  const setting = loadState(autoTestFile, 'auto_test', data => typeof data.enabled === 'boolean');
+  let autoTestEnabled = !setting.error && (initialAutoTestEnabled ?? setting.value?.enabled ??
+    (process.env.CODEX_RELAY_AUTO_TEST !== '0'));
   let testDispatchLock = false;
-  const testBusy = () => testDispatchLock || tests.some(isPendingJob);
+  function testBusy() {
+    if (testDispatchLock) return true;
+    // An injected runner can update its job object independently of polling.
+    if (startTestImpl && !testPolling) {
+      for (const owner of pool.reservations.values()) if (!isPendingJob(owner)) pool.unreserve(owner);
+    }
+    return tests.some(isPendingJob);
+  }
   let autoTestLastRunAt = 0;
   let autoTestLastTarget = null;
   let autoTestLastError = '';
@@ -324,10 +491,12 @@ export function createRelay({
   const newlyJoinedIds = new Set();
   const continuationRounds = new Map();
   let continuationError = '';
+  let continuationLoadError = '';
   let continuationTimer;
   loadContinuations();
   let hasSyncedOnce = false;
   let fingerprintToken = '';
+  let adminBytes = 0;
   let inflight = 0;
   let bytes = 0;
   let omitted = 0;
@@ -335,9 +504,20 @@ export function createRelay({
   let quotaStats = { quotaErrors: 0, restBlockedQuotaCount: 0, restTotalCount: rest.records.size };
   let evaluation;
   let evaluationError='';
+  const reportRoot = dataDir ?? DATA_DIR;
+  function evaluating() {
+    if (evaluation) return true;
+    try {
+      const lock = evaluationLock(reportRoot);
+      return Boolean(lock && !lock.stale);
+    } catch {
+      // Do not start a fingerprint when the fixed suite's status is unreadable.
+      return true;
+    }
+  }
   async function metadata(path) {
     const response = await fetch('http://'+host+':'+port+'/v1/magpie/'+path,{
-      redirect:'error', headers:{authorization:'Bearer magpie'}, signal:AbortSignal.timeout(magpieTimeoutMs)
+      redirect:'error', headers:{authorization:'Bearer magpie'}, signal:internalSignal(magpieTimeoutMs)
     });
     if (!response.ok) throw problem(503,'metadata_unavailable');
     const {data} = await response.json();
@@ -394,9 +574,10 @@ export function createRelay({
 
   // Called only inside the chain, including compensation. Never enqueue recursively.
   async function saveProxiesLocked(excluded) {
+    if (rest.lastLoadError) throw problem(503, rest.lastLoadError);
     const users = currentRestUsers(excluded);
     try {
-      const result = await syncRestProxies?.(users);
+      const result = await syncRestProxies?.(users, { configDir });
       const conflicts = new Set((result?.unisolatedUsers ?? []).map(normalize));
       const isolated = result?.isolatedUsers ?? (syncRestProxies ? users : []);
       setIsolatedUsers(isolated.filter(user => !conflicts.has(normalize(user))));
@@ -416,7 +597,7 @@ export function createRelay({
   }
 
   function queueRestProxySync(force = false) {
-    if (!syncRestProxies) return;
+    if (!syncRestProxies || rest.lastLoadError) return;
     const users = currentRestUsers();
     const signature = signatureOf(users);
     if (restProxySyncing) {
@@ -445,11 +626,30 @@ export function createRelay({
     });
   }
 
-  function commitRemoval(id) {
-    rest.remove(id, { now: nowImpl(), recordCleared: true });
+  async function commitRemoval(id) {
+    try {
+      if (!rest.remove(id, { now: nowImpl(), recordCleared: true })) throw problem(503, 'rest_remove_failed');
+    } catch (error) {
+      // Unlock ran first. Restore the proxy from the rolled-back registry.
+      pool.markOff(id);
+      await saveProxiesLocked();
+      throw error;
+    }
+    clearFailedMark(id);
+    clearAudioVerifyHold(id);
     restIsolationErrors.delete(id);
     restDisableNext.delete(id);
     clearContinuation(id);
+  }
+
+  async function tryRefreshAccountQuota(account) {
+    try {
+      await refreshAccountQuota(account, { configDir, webPort, fetchImpl });
+      return true;
+    } catch (error) {
+      console.error('Magpie account quota refresh failed', account?.user || 'unknown', error?.code || error?.message || error);
+      return false;
+    }
   }
 
   async function releaseReturning(candidates) {
@@ -466,19 +666,53 @@ export function createRelay({
         return false;
       }
       for (const id of ids) {
-        commitRemoval(id);
+        await commitRemoval(id);
+        await tryRefreshAccountQuota(lastAccounts.get(id) || candidates.find(item => item.id === id)?.account || { id });
         newlyJoinedIds.add(id);
       }
       return true;
     });
   }
 
-  async function applyRest(accounts, scan, beforeDrain) {
+  async function applyRest(accounts, scan, beforeDrain, revokedUsers = new Map()) {
     while (pendingTransaction) await pendingTransaction;
-    if (syncRestProxies === syncMagpieRestProxies) setIsolatedUsers(readInitialIsolatedUsers());
+    if (syncRestProxies === syncMagpieRestProxies) {
+      const disk = readInitialIsolatedUsers(configDir);
+      if (rest.lastLoadError) disk.push(...isolatedProxyUsers);
+      setIsolatedUsers(disk);
+    }
     lastAccounts = new Map((accounts || []).filter(account => account?.pin).map(account => [idOf(account.pin), account]));
+    for (const [oldId, hold] of [...audioVerifyHolds]) {
+      const matches = (accounts || []).filter(account => normalize(account?.user) === normalize(hold.user) && account?.pin);
+      if (matches.length !== 1) continue;
+      const nextId = idOf(matches[0].pin);
+      if (nextId === oldId) continue;
+      audioVerifyHolds.delete(oldId);
+      pool.clearOff(oldId, 'audio_verify');
+      audioVerifyHolds.set(nextId, { ...hold, id: nextId, pin: matches[0].pin, account: matches[0] });
+    }
     const enabledCount = [...lastAccounts.values()].filter(a => a?.on === true).length;
-    const result = rest.enforce(accounts, nowImpl(), {scan});
+    // Reconcile a failed verdict before replacing the pool or draining its queue.
+    const identities = restIdentities(accounts);
+    if (failedMarks.size) {
+      rest.emailCounts = identities.emailCounts;
+      migrateFailedMarks(identities);
+    }
+    for (const [id, failed] of failedMarks) {
+      const { test, user, kind = 'luna', diagnosis, at } = failed;
+      if (test) {
+        if (!rest.get(id) && !isClearedTest(test)) {
+          try { markLuna({ ...test, id, user }, Date.parse(test.finishedAt) || nowImpl()); }
+          catch { continue; }
+        }
+      } else if (diagnosis && !rest.get(id)) {
+        try { rest.mark(id, user, diagnosis, at || nowImpl(), kind || 'luna'); }
+        catch { continue; }
+      }
+      clearFailedMark(id);
+      clearAudioVerifyHold(id);
+    }
+    const result = rest.enforce(accounts, nowImpl(), {scan, identities, revokedUsers});
     for (const id of restIsolationErrors.keys()) {
       if (!rest.records.has(id)) restIsolationErrors.delete(id);
     }
@@ -495,6 +729,9 @@ export function createRelay({
     if (result.expiredReleased.length) {
       const released = await releaseReturning(result.expiredReleased);
       result.changed ||= released;
+    } else if (result.changed) {
+      try { await restTransaction(async () => { await saveProxiesLocked(); }); }
+      catch { console.error('Magpie rest proxy sync failed', restProxySyncError); }
     } else if (rest.records.size || lastRestSignature !== null || restProxySyncError || result.prunedMissing.length) {
       queueRestProxySync(result.changed);
     }
@@ -529,8 +766,11 @@ export function createRelay({
     }
   }
   // Both refresh paths observe the same upstream account list.
+  function hasAccountHistory() {
+    return knownAccountIds.size || rest.records.size || failedMarks.size || pool.reservations.size || tests.some(isPendingJob);
+  }
   function transientEmpty(accounts) {
-    if (accounts.length || !knownAccountIds.size) {
+    if (accounts.length || !hasAccountHistory()) {
       emptyAccountReads = 0;
       return false;
     }
@@ -549,13 +789,30 @@ export function createRelay({
     return { quotaErrors, restBlockedQuotaCount, restTotalCount: rest.records.size };
   }
   function sync(observedAccounts) {
-    if (refreshing) return refreshing;
+    if (closed || refreshing) return refreshing;
     pruneContinuations(nowImpl());
+    const snapshotSeq = ++pool.syncSeq;
     refreshing = Promise.all([observedAccounts ?? metadata('accounts?provider=codex&models=1'), metadata('quotas/cards')])
       .then(async ([accounts,cards]) => {
         if (transientEmpty(accounts)) return;
         const quotas = deduplicateCodexCards(cards);
-        await applyRest(accounts, true, blocked => pool.replace(accounts, quotas, blocked));
+        const revokedUsers = new Map();
+        for (const account of accounts || []) {
+          if (account?.lapsed === true && account.user) revokedUsers.set(normalize(account.user), 'account_lapsed');
+        }
+        for (const [user, card] of quotas) {
+          const reason = isLoginRevokedSignal(card?.error) ? card.error : isLoginRevokedSignal(card?.readError) ? card.readError : '';
+          if (reason) revokedUsers.set(user, reason);
+        }
+        await applyRest(accounts, true, blocked => pool.replace(accounts, quotas, blocked, snapshotSeq), revokedUsers);
+        let revoked = false;
+        for (const test of tests) {
+          if (isPendingJob(test) && pool.reservations.get(test.id) !== test) {
+            Object.assign(test, { state: 'failed', error: 'account_revoked', finishedAt: new Date(nowImpl()).toISOString() });
+            revoked = true;
+          }
+        }
+        if (revoked || (testsPersistError && !testDispatchLock)) saveTests();
         quotaStats = countQuotaErrors(quotas);
         triggerImmediateNewAccountTest();
       }).catch(() => {
@@ -565,13 +822,13 @@ export function createRelay({
     return refreshing;
   }
   async function enforceRest() {
-    if (restChecking || refreshing) return;
+    if (closed || restChecking || refreshing) return;
     restChecking = true;
     try {
       const accounts = await metadata('accounts?provider=codex&models=1');
       if (refreshing) return;
       // Use this exact observation for the full refresh, without counting it twice.
-      if (!accounts.length && knownAccountIds.size) return await sync(accounts);
+      if (!accounts.length && hasAccountHistory()) return await sync(accounts);
       emptyAccountReads = 0;
       const result = await applyRest(accounts, false);
       if (result.changed) await sync();
@@ -580,21 +837,23 @@ export function createRelay({
       restChecking = false;
     }
   }
+  function resolveAccountId(id) {
+    if (id.length === 12) return id;
+    const ids = new Set([...lastAccounts.keys(), ...pool.entries.keys(), ...rest.records.keys()]);
+    const matches = [...ids].filter(key => key.startsWith(id));
+    if (matches.length > 1) throw problem(409, 'ambiguous_account_id');
+    return matches[0] ?? id;
+  }
   function findTestAccount(id) {
-    const wanted = String(id || '').toLowerCase();
-    for (const [key, account] of lastAccounts) {
-      if (key === wanted || key.startsWith(wanted)) return {id: key, account};
-    }
-    for (const [key, entry] of pool.entries) {
-      if (key === wanted || key.startsWith(wanted)) {
-        return {id: key, account: {id: key, user: entry.user, pin: entry.pin, on: entry.enabled}};
-      }
-    }
-    return null;
+    const key = resolveAccountId(id);
+    const account = lastAccounts.get(key);
+    if (account) return {id: key, account};
+    const entry = pool.entries.get(key);
+    return entry ? {id: key, account: {id: key, user: entry.user, pin: entry.pin, on: entry.enabled}} : null;
   }
   async function getFingerprintToken(force = false) {
     if (fingerprintToken && !force) return fingerprintToken;
-    const response = await fetch('http://127.0.0.1:' + fingerprintPort + '/', {signal: AbortSignal.timeout(4000)});
+    const response = await fetch('http://127.0.0.1:' + fingerprintPort + '/', {signal: internalSignal(4000)});
     if (!response.ok) throw problem(503, 'fingerprint_unavailable');
     const html = await response.text();
     const match = html.match(/window\.__FINGERPRINT__=(\{.*?\})<\/script>/s);
@@ -604,21 +863,25 @@ export function createRelay({
     fingerprintToken = token;
     return token;
   }
-  async function fingerprintApi(path, {method = 'GET', body, retried = false, beforeSend} = {}) {
+  async function fingerprintApi(path, {method = 'GET', body, retried = false, beforeSend, onRejected} = {}) {
+    lifetime.signal.throwIfAborted();
     const token = await getFingerprintToken();
+    lifetime.signal.throwIfAborted();
     beforeSend?.();
     const response = await fetch('http://127.0.0.1:' + fingerprintPort + '/api/' + path, {
       method,
       redirect: 'error',
       headers: {authorization: 'Bearer ' + token, ...(body ? {'content-type': 'application/json'} : {})},
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(10000)
+      signal: internalSignal(10000)
     });
-    if (response.status === 401 && !retried) {
-      fingerprintToken = '';
-      return fingerprintApi(path, {method, body, retried: true, beforeSend});
-    }
     if (!response.ok) {
+      onRejected?.();
+      if (response.status === 401 && !retried) {
+        fingerprintToken = '';
+        return fingerprintApi(path, {method, body, retried: true, beforeSend, onRejected});
+      }
+      if (response.status === 400 && method === 'POST') throw problem(503, 'fingerprint_job_failed');
       if (response.status === 409) throw problem(409, 'fingerprint_busy');
       if (response.status === 404) throw problem(404, 'fingerprint_job_missing');
       if (response.status === 503) throw problem(503, 'fingerprint_unavailable');
@@ -626,11 +889,41 @@ export function createRelay({
     }
     return response.json();
   }
+  // Reserve durably before POST. A crash before the job ID is known keeps the
+  // account busy until the same deadline as a queued job, without replaying POST.
+  function stageTests() {
+    if (pending.error) {
+      testsPersistError = pending.error;
+      throw problem(503, 'tests_persist_failed');
+    }
+    try {
+      const snapshot = dispatchingTest ? [dispatchingTest, ...tests] : tests;
+      writeJsonAtomic(pendingFile, { version: 1, tests: snapshot });
+    } catch (error) {
+      testsPersistError = 'tests_persist_failed:' + (error.code || 'write');
+      throw problem(503, 'tests_persist_failed');
+    }
+  }
   function saveTests() {
-    tests = tests.slice(0, 200);
-    writeTestsFile(tests, testsFile);
+    tests = tests.filter((test, i) => i < 200 || isPendingJob(test) || test.isolationPending);
+    try {
+      stageTests();
+      // Never replace damaged history. Retry once the blocked path is removed.
+      if (history.error) {
+        const recovered = loadState(testsFile, 'tests', validTests);
+        if (recovered.error || recovered.value) return;
+        history.error = '';
+      }
+      if (dispatchingTest) return;
+      renameSync(pendingFile, testsFile);
+      testsPersistError = '';
+    } catch (error) {
+      if (error.code !== 'tests_persist_failed') testsPersistError = 'tests_persist_failed:' + (error.code || 'publish');
+      console.error('Could not save fingerprint tests', testsPersistError);
+    }
   }
   function saveContinuations() {
+    if (continuationLoadError) return;
     try {
       writeJsonAtomic(continuationFile, { version: 1, rounds: Object.fromEntries(continuationRounds) });
       continuationError = '';
@@ -645,7 +938,7 @@ export function createRelay({
   function pruneContinuations(now) {
     let changed = false;
     for (const [id, round] of continuationRounds) {
-      if (now - round.lastAt <= roundTimeoutMs) continue;
+      if (failedMarks.has(id) || now - round.lastAt <= roundTimeoutMs) continue;
       continuationRounds.delete(id);
       changed = true;
     }
@@ -658,13 +951,21 @@ export function createRelay({
       for (const [id, round] of Object.entries(data.rounds)) {
         if (!Number.isFinite(round?.lastAt) || !Number.isFinite(round.nextAt) ||
             !Array.isArray(round.runs) || ![1, 2].includes(round.runs.length)) continue;
+        const seen = new Set();
+        round.runs = round.runs.filter(run => {
+          if (!run?.jobId) return true;
+          if (seen.has(run.jobId)) return false;
+          seen.add(run.jobId);
+          completedJobs.add(run.jobId);
+          return true;
+        });
         continuationRounds.set(id, round);
       }
       pruneContinuations(nowImpl());
     } catch (error) {
       if (error?.code === 'ENOENT') return;
-      continuationError = String(error?.code || 'continuation_load_failed');
-      console.error('Could not load continuations', continuationError);
+      continuationLoadError = String(error?.code || 'continuation_load_failed');
+      console.error('Could not load continuations', continuationLoadError);
     }
   }
   function summarizeTest(job, test) {
@@ -681,6 +982,10 @@ export function createRelay({
     }
     if (!result) {
       return { state: 'failed', prediction: null, usedOutputs: 0, error: 'target_account_mismatch',
+        finishedAt: job?.finishedAt || null };
+    }
+    if (result.target?.model !== undefined && !['codex/gpt-6.3-astra', 'gpt-6.3-astra'].includes(result.target.model)) {
+      return { state: 'failed', prediction: null, usedOutputs: 0, error: 'target_model_mismatch',
         finishedAt: job?.finishedAt || null };
     }
     const analysis = result?.analysis || {};
@@ -701,17 +1006,25 @@ export function createRelay({
       error: result?.error || job?.error || null
     };
   }
-  function isAutoTestEligible(entry) {
-    if (!entry) return false;
-    const raw = lastAccounts.get(entry.id);
-    if (!raw || raw.on !== true || entry.enabled !== true) return false;
-    if (pool.state(entry) !== 'ready') return false;
-    if (rest.get(entry.id) || rest.hasUser(entry.user)) return false;
-    if (isolatedProxyUsers.has(normalize(entry.user))) return false;
-    return true;
+  function testTargetError(id, user, owner) {
+    const entry = pool.entries.get(id);
+    const raw = lastAccounts.get(id);
+    if (closed || !entry || entry.id !== id || !raw || !user || user !== normalize(raw.user) ||
+        user !== normalize(entry.user) || raw.pin !== entry.pin) return 'account_not_available';
+    if (isolatedProxyUsers.has(user)) return 'rest_proxy_isolated';
+    if (pendingMarks.has(id) || rest.get(id) || rest.hasUser(user)) return 'rest_not_ready';
+    if (audioVerifyHolds.has(id) && !owner?.audioVerify) return 'audio_verify_hold';
+    if (pool.metrics.get(id)?.active || (pool.reservations.has(id) && pool.reservations.get(id) !== owner)) return 'account_busy';
+    if (!pool.supportsModel(entry, 'codex/gpt-6.3-astra')) return 'model_not_supported';
+    if ((!entry.enabled && !owner?.audioVerify) || raw.on !== true || !pool.healthy() ||
+        pool.state(entry, undefined, owner) !== 'ready') return 'account_not_available';
+    return '';
+  }
+  function isAutoTestEligible(entry, owner) {
+    return Boolean(entry && !testTargetError(entry.id, normalize(entry.user), owner));
   }
   function pickAutoLunaCandidate(now = nowImpl()) {
-    if (!autoTestEnabled || !pool.healthy() || evaluation || lastAccounts.size === 0) return null;
+    if (closed || !autoTestEnabled || !pool.healthy() || evaluating() || lastAccounts.size === 0) return null;
     if (testBusy()) return null;
     const eligible = [];
     for (const entry of pool.entries.values()) {
@@ -744,27 +1057,21 @@ export function createRelay({
     eligible.sort((a, b) => a.priority - b.priority || a.lastAt - b.lastAt);
     return eligible[0].entry;
   }
-  async function startLunaTest(id, { auto = false } = {}) {
+  async function startLunaTest(id, { auto = false, audioVerify = false, allowAudioHold = false } = {}) {
+    if (evaluating()) throw problem(409, 'evaluation_running');
     if (testBusy()) throw problem(409, 'test_running');
     testDispatchLock = true;
     try {
       const found = findTestAccount(id);
-      if (!found) throw problem(404, 'account_not_found');
+      if (!found) throw problem(409, 'account_not_found');
       const { account } = found;
-      if (!account?.user) throw problem(400, 'missing_account_user');
       const user = normalize(account.user);
       function checkTarget() {
-        if (auto) {
-          const entry = pool.entries.get(found.id);
-          if (!autoTestEnabled || evaluation || !pool.healthy() || !isAutoTestEligible(entry) ||
-              normalize(entry.user) !== user) throw problem(409, 'auto_test_ineligible');
-        } else {
-          if (isolatedProxyUsers.has(user)) throw problem(409, 'rest_proxy_isolated');
-          const remaining = rest.remaining(found.id, nowImpl());
-          if (remaining > 0) throw problem(409, 'rest_not_ready', Math.ceil(remaining / 1000));
-        }
+        const error = testTargetError(found.id, user, test);
+        if (auto && (error || !autoTestEnabled || evaluating())) throw problem(409, 'auto_test_ineligible');
+        if (error) throw problem(409, error);
+        if (pool.reservations.get(found.id) !== test) throw problem(409, 'account_busy');
       }
-      checkTarget();
       const payload = {
         targets: [{model: 'codex/gpt-6.3-astra', account: account.user, accountName: account.user}],
         api: 'auto', effort: 'low', serviceTier: 'default', strict: false,
@@ -774,11 +1081,20 @@ export function createRelay({
         id: found.id, user: account.user, email: emailOf(account.user), jobId: null,
         state: 'running', auto, startedAt: new Date(nowImpl()).toISOString(), finishedAt: null,
         decision: null, prediction: null, probability: null, rankingScore: null, astraScore: null,
-        usedOutputs: null, totalSamples: null, truncatedSamples: 0, error: null
+        usedOutputs: null, totalSamples: null, truncatedSamples: 0, error: null,
+        audioVerify: Boolean(audioVerify)
       };
+      const error = testTargetError(found.id, user, allowAudioHold ? { audioVerify: true } : undefined);
+      if (error) throw problem(409, auto ? 'auto_test_ineligible' : error);
+      if (!pool.reserve(test)) throw problem(409, 'account_busy');
+      let unconfirmed = false;
       try {
+        checkTarget();
         if (auto && startTestImpl) {
           const started = await startTestImpl(found.id, { auto });
+          if (started && isPendingJob(started) && pool.reservations.get(found.id) === test) {
+            pool.reservations.set(found.id, started);
+          } else pool.unreserve(test);
           if (started && !tests.includes(started)) {
             tests.unshift(started);
             saveTests();
@@ -786,16 +1102,38 @@ export function createRelay({
           newlyJoinedIds.delete(found.id);
           return started;
         }
-        const job = await fingerprintApi('jobs', { method: 'POST', body: payload, beforeSend: checkTarget });
+        const job = await fingerprintApi('jobs', {
+          method: 'POST', body: payload,
+          beforeSend() {
+            checkTarget();
+            dispatchingTest = test;
+            stageTests();
+            unconfirmed = true;
+          },
+          onRejected() { unconfirmed = false; }
+        });
         if (!job?.id) throw problem(503, 'fingerprint_job_failed');
+        if (pool.reservations.get(found.id) !== test) throw problem(409, 'account_revoked');
         test.jobId = job.id;
+        dispatchingTest = undefined;
       } catch (error) {
-        if (auto && error?.code !== 'auto_test_ineligible') {
+        const staged = dispatchingTest === test;
+        dispatchingTest = undefined;
+        if (unconfirmed && pool.reservations.get(found.id) === test) {
+          // Keep the pre-POST snapshot and its original deadline until polling expires it.
+          test.error = 'fingerprint_job_unconfirmed';
+          tests.unshift(test);
+          newlyJoinedIds.delete(found.id);
+          if (timedOut(error)) throw problem(504, 'relay_timeout');
+          throw error;
+        }
+        pool.unreserve(test);
+        if (!closed && auto && error?.code !== 'auto_test_ineligible') {
           tests.unshift({ ...test, state: 'failed', creationFailed: true, finishedAt: new Date(nowImpl()).toISOString(),
             error: String(error?.code || error?.message || 'fingerprint_job_failed') });
           newlyJoinedIds.delete(found.id);
           saveTests();
-        }
+        } else if (staged && !closed && error.code !== 'tests_persist_failed') saveTests();
         if (timedOut(error)) throw problem(504, 'relay_timeout');
         throw error;
       }
@@ -823,61 +1161,118 @@ export function createRelay({
   }
   function scheduleContinuation() {
     clearTimeout(continuationTimer);
-    if (continuationDelayMs <= 0) {
-      queueMicrotask(() => { maybeRunAutoLunaTest(); });
-      return;
-    }
+    // Even a zero delay must run after the poller's finally releases the reservation.
     continuationTimer = setTimeout(() => { maybeRunAutoLunaTest(); }, continuationDelayMs);
     continuationTimer.unref?.();
   }
   function isClearedTest(test) {
     return rest.isClearedDiagnosis(test.user, { job: test.jobId, createdAt: test.startedAt });
   }
-  function isolateAudioUnsupported(lease) {
-    audioRejects++;
-    const id = lease.id;
-    const account = lastAccounts.get(id) || { id, user: lease.user || pool.entries.get(id)?.user, pin: lease.pin };
-    if (!account?.user) return;
-    const userLower = normalize(account.user);
-    pool.markOff(id);
-    pendingMarks.set(id, (pendingMarks.get(id) || 0) + 1);
+  function clearAudioVerifyHold(id) {
+    const timer = audioVerifyTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      audioVerifyTimers.delete(id);
+    }
+    if (!audioVerifyHolds.delete(id)) return;
+    const entry = pool.entries.get(id);
+    if (entry?.reason === 'audio_verify') pool.clearOff(id, 'audio_verify');
+  }
+
+  function fallbackAudioIsolation(id, fallback = {}) {
+    const hold = audioVerifyHolds.get(id);
+    if (!hold) return;
+    const at = nowImpl();
+    const diagnosis = {
+      prediction: 'gpt-5.6-luna',
+      usedOutputs: fallback.usedOutputs ?? null,
+      probability: fallback.probability ?? null,
+      job: fallback.job || 'audio-unsupported',
+      reason: 'audio-unsupported'
+    };
+    beginIsolation(id);
     const work = restTransaction(async () => {
       clearContinuation(id);
-      rest.mark(id, account.user, {
-        prediction: 'gpt-5.6-luna',
-        usedOutputs: null,
-        probability: null,
-        job: 'audio-unsupported'
-      }, nowImpl());
+      rest.mark(id, hold.user, diagnosis, at, 'luna');
       pool.markOff(id);
-      try {
-        await saveProxiesLocked();
-      } catch {
-        console.error('Magpie audio-unsupported proxy sync failed', restProxySyncError);
-      }
+      await saveProxiesLocked();
       const enabledCount = [...lastAccounts.values()].filter(a => a?.on === true).length;
-      if (!(enabledCount <= 1 && account.on === true && isolatedProxyUsers.has(userLower))) {
-        queueRestDisable(account, id);
+      if (!(enabledCount <= 1 && hold.account?.on === true && isolatedProxyUsers.has(normalize(hold.user)))) {
+        queueRestDisable(hold.account || { id, user: hold.user, pin: hold.pin }, id);
       }
-    }).finally(() => {
-      const count = pendingMarks.get(id) - 1;
-      if (count) pendingMarks.set(id, count);
-      else pendingMarks.delete(id);
-      pool.drain();
+    }).then(() => {
+      clearAudioVerifyHold(id);
+      finishMark(id);
       void sync();
+    }).catch(error => {
+      holdFailedMark(id, hold.user, undefined, 'luna', diagnosis, at);
+      pool.markOff(id);
+      console.error('Could not persist audio isolation', error?.code || 'rest_persist_failed');
     });
     return work;
   }
-  async function isolateAsLuna(test, verdict, now) {
-    while (pendingTransaction) await pendingTransaction;
-    if (isClearedTest(test)) return;
+
+  function startAudioVerification(id) {
+    const hold = audioVerifyHolds.get(id);
+    if (!hold || closed) return;
+    if (testBusy()) return void fallbackAudioIsolation(id);
+    void startLunaTest(id, { audioVerify: true, allowAudioHold: true }).catch(() => fallbackAudioIsolation(id));
+  }
+
+  function isolateAudioUnsupported(lease) {
+    audioRejects++;
+    const identity = currentAccountIdentity(lease.id, lease.user || pool.entries.get(lease.id)?.user,
+      { id: lease.id, user: lease.user || pool.entries.get(lease.id)?.user, pin: lease.pin });
+    const id = identity.id;
+    const account = identity.account || { id, user: identity.user, pin: lease.pin };
+    if (!account?.user) return;
+    audioVerifyHolds.set(id, { id, user: account.user, pin: account.pin || lease.pin, account });
+    pool.markOff(id, 'audio_verify');
+    queueMicrotask(() => startAudioVerification(id));
+  }
+
+  function isolateRevoked(lease, result) {
+    const identity = currentAccountIdentity(lease.id, lease.user || pool.entries.get(lease.id)?.user,
+      { id: lease.id, user: lease.user || pool.entries.get(lease.id)?.user, pin: lease.pin });
+    const id = identity.id;
+    const account = identity.account || { id, user: identity.user, pin: lease.pin };
+    if (!account?.user) return;
+    const at = nowImpl();
+    const diagnosis = {
+      prediction: 'login-revoked', usedOutputs: null, probability: null,
+      job: 'upstream-401', reason: result?.error || 'upstream_401_login_revoked'
+    };
+    beginIsolation(id);
+    pool.markOff(id, 'revoked');
+    void restTransaction(async () => {
+      rest.mark(id, account.user, diagnosis, at, 'revoked');
+      pool.markOff(id);
+      await saveProxiesLocked();
+      const enabledCount = [...lastAccounts.values()].filter(a => a?.on === true).length;
+      if (!(enabledCount <= 1 && account.on === true && isolatedProxyUsers.has(normalize(account.user)))) {
+        queueRestDisable(account, id);
+      }
+    }).then(() => { finishMark(id); void sync(); }).catch(error => {
+      holdFailedMark(id, account.user, undefined, 'revoked', diagnosis, at);
+      pool.markOff(id);
+      console.error('Could not persist revoked-login isolation', error?.code || 'rest_persist_failed');
+    });
+  }
+  function markLuna(test, now) {
     rest.mark(test.id, test.user, {
-      prediction: verdict?.winner || topModelOf(test) || 'gpt-5.6-luna',
-      usedOutputs: test.usedOutputs,
-      probability: null,
-      job: test.jobId
+      prediction: test.roundVerdict.winner, usedOutputs: test.usedOutputs, probability: null, job: test.jobId
     }, now);
-    pool.markOff(test.id);
+  }
+  async function isolateAsLuna(test, now) {
+    beginIsolation(test.id);
+    try {
+      markLuna(test, now);
+    } catch (error) {
+      test.isolationPending = true;
+      holdFailedMark(test.id, test.user, test);
+      throw error;
+    }
+    finishMark(test.id);
     const account = lastAccounts.get(test.id) || {id: test.id, user: test.user};
     const enabledCount = [...lastAccounts.values()].filter(a => a?.on === true).length;
     if (!(enabledCount <= 1 && account?.on === true && isolatedProxyUsers.has(String(account.user || '').trim().toLowerCase()))) {
@@ -889,15 +1284,78 @@ export function createRelay({
   async function handleCompletedTest(test, now = nowImpl()) {
     while (pendingTransaction) await pendingTransaction;
     if (isClearedTest(test)) return;
+    if (test.jobId) {
+      if (completedJobs.has(test.jobId) || rest.get(test.id)?.job === test.jobId ||
+          continuationRounds.get(test.id)?.runs.some(run => run.jobId === test.jobId)) return;
+      completedJobs.add(test.jobId);
+      if (completedJobs.size > 400) completedJobs.delete(completedJobs.values().next().value);
+    }
+    if (test.audioVerify) {
+      const hold = audioVerifyHolds.get(test.id);
+      if (!hold) return;
+      if (test.state !== 'completed') {
+        fallbackAudioIsolation(test.id, { job: test.jobId, usedOutputs: test.usedOutputs, probability: test.probability });
+        return;
+      }
+      if (hasFullSamples(test) && topModelOf(test)) {
+        const top = topModelOf(test);
+        test.roundVerdict = { decided: true, winner: top, counts: { [top]: 1 }, validRuns: 1, isLuna: top === 'gpt-5.6-luna' };
+        test.continuation = null;
+        if (test.roundVerdict.isLuna) {
+          await isolateAsLuna(test, now);
+          clearAudioVerifyHold(test.id);
+        } else if (top === 'gpt-6.3-astra') {
+          clearContinuation(test.id);
+          clearAudioVerifyHold(test.id);
+        } else {
+          fallbackAudioIsolation(test.id, { job: test.jobId, usedOutputs: test.usedOutputs, probability: test.probability });
+        }
+        return;
+      }
+      let round = continuationRounds.get(test.id);
+      if (!round || now - round.lastAt > roundTimeoutMs) {
+        round = { startedAt: now, lastAt: now, nextAt: now, runs: [] };
+        continuationRounds.set(test.id, round);
+      }
+      round.runs.push({ state: test.state, prediction: test.prediction, usedOutputs: test.usedOutputs,
+        truncatedSamples: test.truncatedSamples, jobId: test.jobId });
+      round.lastAt = now;
+      round.nextAt = now + continuationDelayMs;
+      if (round.runs.length < 3) {
+        saveContinuations();
+        test.continuation = { attempt: round.runs.length, maxAttempts: 3, pending: true };
+        test.roundVerdict = null;
+        const nextId = test.id;
+        const timer = setTimeout(() => {
+          audioVerifyTimers.delete(nextId);
+          if (closed || !audioVerifyHolds.has(nextId) || testBusy()) return;
+          void startLunaTest(nextId, { audioVerify: true, allowAudioHold: true }).catch(() => fallbackAudioIsolation(nextId));
+        }, continuationDelayMs);
+        audioVerifyTimers.set(nextId, timer);
+        timer.unref?.();
+        return;
+      }
+      const verdict = decideRoundTopModel(round.runs);
+      test.continuation = { attempt: round.runs.length, maxAttempts: 3, pending: false };
+      test.roundVerdict = verdict;
+      if (verdict.isLuna) {
+        await isolateAsLuna(test, now);
+        clearAudioVerifyHold(test.id);
+      } else if (verdict.winner === 'gpt-6.3-astra') {
+        clearContinuation(test.id);
+        clearAudioVerifyHold(test.id);
+      } else {
+        fallbackAudioIsolation(test.id, { job: test.jobId, usedOutputs: test.usedOutputs, probability: test.probability });
+      }
+      return;
+    }
     // 1. 3/3 full samples -> decide immediately by top model only (ignore score/probability)
-    if (hasFullSamples(test)) {
-      clearContinuation(test.id);
+    if (hasFullSamples(test) && topModelOf(test)) {
       const top = topModelOf(test);
       test.roundVerdict = { decided: Boolean(top), winner: top, counts: top ? { [top]: 1 } : {}, validRuns: top ? 1 : 0, isLuna: top === 'gpt-5.6-luna' };
       test.continuation = null;
-      if (top === 'gpt-5.6-luna') {
-        await isolateAsLuna(test, test.roundVerdict, now);
-      }
+      if (test.roundVerdict.isLuna) await isolateAsLuna(test, now);
+      clearContinuation(test.id);
       return;
     }
     // 2. Partial/failed samples -> continue up to 3 attempts, then pick majority top model (no score/AND gate)
@@ -917,22 +1375,21 @@ export function createRelay({
     round.nextAt = now + continuationDelayMs;
     if (round.runs.length < 3) {
       saveContinuations();
-      const pending = autoTestEnabled && isAutoTestEligible(pool.entries.get(test.id));
+      const pending = autoTestEnabled && isAutoTestEligible(pool.entries.get(test.id), test);
       test.continuation = { attempt: round.runs.length, maxAttempts: 3, pending };
       test.roundVerdict = null;
       if (pending) scheduleContinuation();
       return;
     }
     const verdict = decideRoundTopModel(round.runs);
-    clearContinuation(test.id);
     test.continuation = { attempt: round.runs.length, maxAttempts: 3, pending: false };
     test.roundVerdict = verdict;
-    if (verdict.isLuna) {
-      await isolateAsLuna(test, verdict, now);
-    }
+    if (verdict.isLuna) await isolateAsLuna(test, now);
+    clearContinuation(test.id);
   }
   async function pollLunaTests() {
-    if (testPolling) return;
+    if (closed || testPolling) return;
+    if (testsPersistError && !testDispatchLock) saveTests();
     const running = tests.filter(isPendingJob);
     if (!running.length) return;
     testPolling = true;
@@ -941,10 +1398,11 @@ export function createRelay({
       for (const test of running) {
         let job;
         try {
-          job = await fingerprintApi('jobs/' + encodeURIComponent(test.jobId));
+          if (test.jobId) job = await fingerprintApi('jobs/' + encodeURIComponent(test.jobId));
         } catch {
           // Transient failures and missing jobs share the same local deadline.
         }
+        if (closed || !isPendingJob(test)) continue;
         const now = nowImpl();
         if (!job?.state || isPendingJob(job)) {
           if (now - Date.parse(test.startedAt) <= jobTimeoutMs) continue;
@@ -955,11 +1413,18 @@ export function createRelay({
           test.finishedAt ||= new Date(now).toISOString();
         }
         changed = true;
-        await handleCompletedTest(test, now);
+        try {
+          await handleCompletedTest(test, now);
+        } catch (error) {
+          test.error = error?.code || 'fingerprint_result_failed';
+        } finally {
+          pool.unreserve(test);
+        }
       }
     } finally {
       if (changed) saveTests();
       testPolling = false;
+      triggerImmediateNewAccountTest();
     }
   }
   async function handle(req,res) {
@@ -969,25 +1434,38 @@ export function createRelay({
         (req.headers.origin && req.headers.origin !== 'http://'+authority) ||
         req.headers['sec-fetch-site'] === 'cross-site') throw problem(403,'local_only');
     const route = req.url.split('?')[0];
+    if (req.method === 'POST' && (route.startsWith('/rest/') || route.startsWith('/test/'))) {
+      // Reserve the entire decoded allowance, including chunked and compressed bodies.
+      if (adminBytes + adminBodyLimit > adminBudget || inflight >= 48) throw problem(503, 'relay_full', 5);
+      adminBytes += adminBodyLimit;
+      inflight++;
+      try { return await dispatch(req, res, route); }
+      finally { adminBytes -= adminBodyLimit; inflight--; }
+    }
+    return dispatch(req, res, route);
+  }
+
+  async function dispatch(req, res, route) {
     if (route==='/evaluation' && req.method==='POST') {
-      if (req.headers.origin!=='http://'+authority || req.headers['x-confirm-evaluation']!=='run-six' ||
+      if (req.headers.origin!=='http://'+req.headers.host || req.headers['x-confirm-evaluation']!=='run-six' ||
           req.headers['sec-fetch-site']!=='same-origin') throw problem(403,'local_confirmation_required');
       req.resume();
-      if (evaluation || reports().lockAt) throw problem(409,'evaluation_running');
+      if (evaluating()) throw problem(409,'evaluation_running');
+      if (testBusy()) throw problem(409,'test_running');
       if (!pool.healthy() || pool.delay('all')) throw problem(503,'pool_not_ready');
       evaluationError='';
-      evaluation=runSuite('relay','high').catch(()=>{ evaluationError='evaluation_failed'; })
+      evaluation=startSuite('relay','high',undefined,reportRoot).catch(()=>{ evaluationError='evaluation_failed'; })
         .finally(()=>{evaluation=undefined;});
       json(res,202,{accepted:true});
       return;
     }
     if (route==='/evaluation' && req.method==='GET') {
-      json(res,200,{...reports(),running:Boolean(evaluation),error:evaluationError});
+      json(res,200,{...reports(reportRoot),running:evaluating(),error:evaluationError});
       return;
     }
     if (route==='/rest/mark' && req.method==='POST') {
       if (req.headers['x-confirm-rest']!=='1') throw problem(403,'confirmation_required');
-      const payload = await getBody(req);
+      const payload = await getBody(req, { maxBytes: adminBodyLimit });
       const id = String(payload.data?.id || '');
       if (!/^[a-f0-9]{6,12}$/.test(id)) throw problem(400,'invalid_account_id');
       const found = findTestAccount(id);
@@ -1000,38 +1478,33 @@ export function createRelay({
       try {
         await restTransaction(async () => {
           const latestTest = tests.find(t => t.id === found.id || normalize(t.user) === userLower);
-          // mark replaces records, never mutates their values. Preserve map order on rollback.
-          const prevRecords = rest.get(found.id) ? new Map(rest.records) : null;
-          const prevCleared = new Map(rest.cleared);
+          const previous = rest.snapshot();
           const entry = pool.entries.get(found.id);
           const prevPool = entry && { enabled: entry.enabled, reason: entry.reason };
-          pool.markOff(found.id);
           rest.mark(found.id, account.user, {
             prediction: latestTest?.prediction || 'gpt-5.6-luna',
             usedOutputs: latestTest?.usedOutputs ?? null,
             probability: latestTest?.probability ?? null,
             job: latestTest?.jobId || 'manual'
           }, nowImpl());
+          pool.markOff(found.id);
           try {
             await saveProxiesLocked();
           } catch (error) {
-            rest.remove(found.id, { recordCleared: false, persist: false });
-            if (prevRecords) rest.records = prevRecords;
-            rest.cleared = prevCleared;
-            rest.persist();
+            const marked = rest.snapshot();
+            Object.assign(rest, previous);
+            rest.commit(marked);
             if (entry) Object.assign(entry, prevPool);
             throw error;
           }
+          clearFailedMark(found.id);
           const enabledCount = [...lastAccounts.values()].filter(a => a?.on === true).length;
           if (!(enabledCount <= 1 && account.on === true && isolatedProxyUsers.has(userLower))) {
             queueRestDisable(account, found.id);
           }
         });
       } finally {
-        const count = pendingMarks.get(found.id) - 1;
-        if (count) pendingMarks.set(found.id, count);
-        else pendingMarks.delete(found.id);
-        pool.drain();
+        finishMark(found.id);
       }
       await sync();
       json(res,200,{marked:true,id:found.id,isolated:isolatedProxyUsers.has(userLower)});
@@ -1039,22 +1512,25 @@ export function createRelay({
     }
     if (route==='/test/auto' && req.method==='POST') {
       if (req.headers['x-confirm-test']!=='1') throw problem(403,'confirmation_required');
-      const payload = await getBody(req);
+      const payload = await getBody(req, { maxBytes: adminBodyLimit });
       if (typeof payload.data?.enabled !== 'boolean') throw problem(400,'invalid_enabled');
+      try {
+        writeJsonAtomic(autoTestFile, { enabled: payload.data.enabled, updatedAt: new Date().toISOString() });
+      } catch { throw problem(503, 'auto_test_persist_failed'); }
+      setting.error = '';
       autoTestEnabled = payload.data.enabled;
-      writeAutoTestSetting(autoTestEnabled, autoTestFile);
       json(res,200,{enabled:autoTestEnabled});
       return;
     }
     if (route==='/rest/release' && req.method==='POST') {
       if (req.headers['x-confirm-release']!=='1') throw problem(403,'confirmation_required');
-      const payload = await getBody(req);
+      const payload = await getBody(req, { maxBytes: adminBodyLimit });
       const id = String(payload.data?.id || '');
       if (!/^[a-f0-9]{6,12}$/.test(id)) throw problem(400,'invalid_rest_id');
-      const force = Boolean(payload.data?.force);
-      const retest = payload.data?.retest === undefined ? force : Boolean(payload.data?.retest);
+      const { force = false, retest = true } = payload.data;
+      if (typeof force !== 'boolean' || typeof retest !== 'boolean') throw problem(400, 'invalid_release_flags');
       const record = await restTransaction(async () => {
-        const target = rest.get(id);
+        const target = rest.get(resolveAccountId(id));
         if (!target) throw problem(404,'rest_record_missing');
         const remaining = rest.remaining(target.id, nowImpl());
         if (!force && remaining > 0) throw problem(409,'rest_not_ready',Math.ceil(remaining/1000));
@@ -1069,28 +1545,34 @@ export function createRelay({
           await saveProxiesLocked();
           throw problem(503, timedOut(error) ? 'relay_timeout' : error?.code || 'magpie_enable_failed');
         }
-        commitRemoval(target.id);
-        return target;
+        try {
+          await commitRemoval(target.id);
+        } catch (error) {
+          queueRestDisable(entry, target.id);
+          throw error;
+        }
+        return { record: target, account: entry };
       });
+      const quotaRefreshed = await tryRefreshAccountQuota(record.account);
+      if (retest) newlyJoinedIds.add(record.record.id);
       await sync();
       if (retest) {
-        newlyJoinedIds.add(record.id);
         triggerImmediateNewAccountTest();
       }
-      json(res,200,{released:true,forced:force,id:record.id,retestQueued:Boolean(retest)});
+      json(res,200,{released:true,forced:force,id:record.record.id,retestQueued:Boolean(retest),quotaRefreshed});
       return;
     }
     if (route==='/rest/remove' && req.method==='POST') {
       if (req.headers['x-confirm-rest']!=='1') throw problem(403,'confirmation_required');
-      const payload = await getBody(req);
+      const payload = await getBody(req, { maxBytes: adminBodyLimit });
       const id = String(payload.data?.id || '');
       if (!/^[a-f0-9]{6,12}$/.test(id)) throw problem(400,'invalid_rest_id');
       const record = await restTransaction(async () => {
-        const target = rest.get(id);
+        const target = rest.get(resolveAccountId(id));
         if (!target) throw problem(404,'rest_record_missing');
         if (lastAccounts.has(target.id) || pool.entries.has(target.id)) throw problem(409,'account_still_present');
         await saveProxiesLocked(new Set([target.id]));
-        commitRemoval(target.id);
+        await commitRemoval(target.id);
         return target;
       });
       json(res,200,{removed:true,id:record.id,user:record.user});
@@ -1098,11 +1580,11 @@ export function createRelay({
     }
     if (route==='/test/luna' && req.method==='POST') {
       if (req.headers['x-confirm-test']!=='1') throw problem(403,'confirmation_required');
-      const payload = await getBody(req);
+      const payload = await getBody(req, { maxBytes: adminBodyLimit });
       const id = String(payload.data?.id || '');
       if (!/^[a-f0-9]{6,12}$/.test(id)) throw problem(400,'invalid_account_id');
-      const test = await startLunaTest(id);
-      json(res,202,{accepted:true,test});
+      const test = await startLunaTest(resolveAccountId(id));
+      json(res,202,{accepted:true,test, persistenceError: testsPersistError || history.error || undefined});
       return;
     }
     if (req.method === 'GET' && route === '/') {
@@ -1123,6 +1605,7 @@ export function createRelay({
       const stats = pool.report();
       stats.rest = rest.report(lastAccounts, nowImpl(), { isolatedUsers: isolatedProxyUsers });
       stats.restDurationMs = rest.restMs;
+      stats.revokedRestDurationMs = REVOKED_REST_MS;
       stats.tests = tests.slice(0, 100).map(test => {
         if (!test.continuation?.pending) return test;
         const round = continuationRounds.get(test.id);
@@ -1130,9 +1613,9 @@ export function createRelay({
             round.runs.at(-1)?.jobId === test.jobId && isAutoTestEligible(pool.entries.get(test.id))) return test;
         return { ...test, continuation: { ...test.continuation, pending: false } };
       });
-      const restByShort = new Map(stats.rest.map(record => [record.short, record]));
+      const restById = new Map(stats.rest.map(record => [record.id, record]));
       for (const account of stats.accounts) {
-        const mark = restByShort.get(account.id);
+        const mark = restById.get(account.fullId ?? account.id);
         if (!mark) continue;
         account.lunaMarked = true;
         account.restSince = mark.restSince;
@@ -1145,11 +1628,20 @@ export function createRelay({
       stats.restProxySyncError = restProxySyncError;
       stats.restUnisolatedUsers = [...new Set(currentRestUsers().map(normalize))]
         .filter(key => !isolatedProxyUsers.has(key)).sort();
-      stats.restIsolated = restIsolationErrors.size === 0 && !restProxySyncError && stats.restUnisolatedUsers.length === 0;
-      stats.restPersistError = rest.lastPersistError;
-      stats.persistenceError = stats.persistenceError || rest.lastPersistError || continuationError;
+      stats.restIsolated = !rest.lastLoadError && !failedMarks.size && restIsolationErrors.size === 0 && !restProxySyncError && stats.restUnisolatedUsers.length === 0;
+      stats.restPersistError = rest.lastPersistError || failedMarks.values().next().value?.error || '';
+      stats.restLoadState = rest.loadState;
+      stats.restLoadError = rest.lastLoadError;
+      stats.testsLoadError = pending.error || history.error;
+      stats.testsPersistError = testsPersistError;
+      stats.cooldownLoadError = cooldown.error;
+      stats.autoTestLoadError = setting.error;
+      stats.continuationLoadError = continuationLoadError;
+      stats.persistenceError = rest.lastLoadError || stats.restPersistError || setting.error || stats.testsLoadError ||
+        testsPersistError || cooldown.error || cooldownPersistError || continuationLoadError || continuationError;
       const nextCand = pickAutoLunaCandidate(nowImpl());
       stats.autoTest = {
+        loadError: setting.error,
         enabled: autoTestEnabled,
         intervalMs: autoTestIntervalMs,
         failCooldownMs: autoTestFailCooldownMs,
@@ -1162,9 +1654,11 @@ export function createRelay({
       };
       stats.omitted = omitted;
       stats.audioRejects = audioRejects;
+      stats.audioVerifyHolds = [...audioVerifyHolds.values()].map(hold => ({ id: hold.id, user: hold.user }));
+      for (const account of stats.accounts) account.audioVerifyPending = audioVerifyHolds.has(account.fullId ?? account.id);
       stats.relayPort = RELAY_PORT;
       stats.available = stats.healthy ? stats.accounts.filter(a => a.state === 'ready').length : 0;
-      stats.evaluating=Boolean(evaluation);
+      stats.evaluating=evaluating();
       stats.ready = stats.healthy && stats.available > 0;
       json(res,route === '/health' && !stats.ready ? 503 : 200,stats);
       return;
@@ -1191,7 +1685,7 @@ export function createRelay({
         omitted += prepared.filtered || 0;
         if (prepared.job.model.startsWith('codex/') && !pool.healthy()) await sync();
       }
-      await forward(req,res,port,route,prepared,pool,controller.signal,isolateAudioUnsupported);
+      await forward(req,res,port,route,prepared,pool,controller.signal,isolateAudioUnsupported,isolateRevoked);
     } finally { inflight--; bytes -= reserved; }
   }
   const server = http.createServer((req,res) => {
@@ -1203,21 +1697,21 @@ export function createRelay({
     });
   });
   server.on('listening',() => { sync(); timer = setInterval(sync,interval); timer.unref(); restTimer = setInterval(enforceRest,restInterval); restTimer.unref(); testTimer = setInterval(pollLunaTests,2000); testTimer.unref(); autoTestTimer = setInterval(() => maybeRunAutoLunaTest(), autoTestTickMs); autoTestTimer.unref(); });
-  server.on('close',() => { clearInterval(timer); clearInterval(restTimer); clearInterval(testTimer); clearInterval(autoTestTimer); clearTimeout(continuationTimer); });
+  server.on('close',() => {
+    closed = true;
+    lifetime.abort();
+    clearInterval(timer); clearInterval(restTimer); clearInterval(testTimer); clearInterval(autoTestTimer); clearTimeout(continuationTimer);
+    for (const timer of audioVerifyTimers.values()) clearTimeout(timer);
+    audioVerifyTimers.clear();
+    for (const test of pool.reservations.values()) pool.unreserve(test);
+    if (testsPersistError && !testDispatchLock) saveTests();
+    pool.flush();
+  });
   return {server,pool,sync,enforceRest,rest,getTests:() => tests,pickAutoLunaCandidate,maybeRunAutoLunaTest,pollLunaTests,handleCompletedTest};
 }
 
 if (import.meta.main) {
-  const file = join(DATA_DIR, 'cooldown.json');
-  const temp = `${file}.${process.pid}.tmp`;
-  let restored = {};
-  try { restored = JSON.parse(readFileSync(file,'utf8')); }
-  catch (err) { if (err.code !== 'ENOENT') throw err; }
-  const pool = new Pool({restored,save: state => {
-    try { mkdirSync(dirname(file),{recursive:true}); writeFileSync(temp,JSON.stringify(state)); renameSync(temp,file); }
-    catch { console.error('Could not save cooldowns. They will be lost on restart.'); }
-  }});
-  const {server} = createRelay({pool});
+  const {server} = createRelay({cooldownFile: join(DATA_DIR, 'cooldown.json')});
   server.on('error', err => {
     console.error('Magpie Relay failed to listen on ' + RELAY_PORT, err?.code || err?.message || err);
     process.exitCode = 1;

@@ -1,11 +1,10 @@
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 import { createRelay, RELAY_PORT } from "./relay/server.mjs"
 import { DATA_DIR } from "./relay/config.mjs"
-import { Pool } from "./relay/pool.mjs"
 
 const port = RELAY_PORT
 let running
+let startingPromise
 let takeoverTimer
 
 async function relayAlreadyRunning() {
@@ -14,14 +13,19 @@ async function relayAlreadyRunning() {
       signal: AbortSignal.timeout(800),
     })
     const data = await response.json()
-    return data?.service === "magpie-relay"
+    return response.ok && data?.service === "magpie-relay"
   } catch {
     return false
   }
 }
 
-export async function ensureLocalRelay(options = {}) {
-  if (running?.server?.listening) return
+export function ensureLocalRelay(options = {}) {
+  if (running?.server?.listening) return Promise.resolve()
+  startingPromise ??= startRelay(options).finally(() => { startingPromise = undefined })
+  return startingPromise
+}
+
+async function startRelay(options) {
   if (await relayAlreadyRunning()) {
     // During plugin reload, the previous host process may exit shortly after the new one loads.
     // Re-check once after a brief grace period so this host takes over :3426 automatically.
@@ -34,31 +38,30 @@ export async function ensureLocalRelay(options = {}) {
     }
     return
   }
-  const dataDir = typeof options.dataDir === "string" && options.dataDir ? options.dataDir : DATA_DIR
-  const cooldown = join(dataDir, "cooldown.json")
-  let restored = {}
+  const dataDir = typeof options.dataDir === "string" && options.dataDir || undefined
+  const {server, pool} = createRelay({dataDir, cooldownFile: join(dataDir ?? DATA_DIR, "cooldown.json")})
   try {
-    restored = JSON.parse(readFileSync(cooldown, "utf8"))
+    await new Promise((resolve, reject) => {
+      const failed = error => {
+        server.off("listening", listening)
+        reject(error)
+      }
+      const listening = () => {
+        server.off("error", failed)
+        resolve()
+      }
+      server.once("error", failed)
+      server.once("listening", listening)
+      server.listen(port, "127.0.0.1")
+    })
+    if (!server.listening) throw new Error("relay_not_listening")
+    // A plugin host may exit without closing its HTTP servers first.
+    const flush = () => pool.flush()
+    process.once("exit", flush)
+    server.once("close", () => process.off("exit", flush))
+    running = {server, pool}
   } catch (error) {
-    if (error.code !== "ENOENT") throw error
+    server.close()
+    throw error
   }
-  const temp = `${cooldown}.${process.pid}.tmp`
-  const pool = new Pool({
-    restored,
-    save: state => {
-      try {
-        mkdirSync(dirname(cooldown), { recursive: true })
-        writeFileSync(temp, JSON.stringify(state))
-        renameSync(temp, cooldown)
-      } catch {}
-    },
-  })
-  const {server} = createRelay({pool})
-  server.listen(port, "127.0.0.1")
-  running = {server, pool}
-  await new Promise((resolve, reject) => {
-    if (server.listening) return resolve()
-    server.once("listening", resolve)
-    server.once("error", reject)
-  })
 }

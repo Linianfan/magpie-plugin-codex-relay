@@ -40,23 +40,38 @@ export function toolVerdict(text,calls) {
   return text.trim()?'tool_text':'graded';
 }
 
+function svgAttributes(tag, source) {
+  const shape = {tag};
+  const attribute = /[ \t\r\n]+([a-zA-Z][a-zA-Z0-9]*)[ \t\r\n]*=[ \t\r\n]*"([^"<>]*)"/y;
+  let offset = 0;
+  while (offset < source.length) {
+    attribute.lastIndex = offset;
+    const match = attribute.exec(source);
+    if (!match) return /^[ \t\r\n]*$/.test(source.slice(offset)) ? shape : null;
+    const [,key,value] = match;
+    if (Object.hasOwn(shape,key)) return null;
+    shape[key] = /^-?[0-9]+(?:\.[0-9]+)?$/.test(value) ? Number(value) : value;
+    offset = attribute.lastIndex;
+  }
+  return shape;
+}
+
 function geometry(text) {
   if (text.length > 1600) return false;
-  const content = text.trim().match(/^<svg\s+xmlns="http:\/\/www.w3.org\/2000\/svg"\s+viewBox="0 0 200 120"\s*>([\s\S]*?)<\/svg>$/);
+  const content = text.match(/^[ \t\r\n]*<svg([^<>]*)>([\s\S]*?)<\/svg>[ \t\r\n]*$/);
   if (!content) return false;
+  const root = svgAttributes('svg', content[1]);
+  if (root?.xmlns !== 'http://www.w3.org/2000/svg' || root.viewBox !== '0 0 200 120' || Object.keys(root).length !== 3) return false;
   const shapes = [];
-  const remaining = content[1].replace(/<(circle|line)\s+([^<>]*?)\/>/g, (whole, tag, attributes) => {
-    const shape = {tag};
-    const rest = attributes.replace(/([a-z][a-z0-9]*)="(-?[0-9]+(?:\.[0-9]+)?|black|none)"/g, (match, key, value) => {
-      if (Object.hasOwn(shape,key)) return match;
-      shape[key] = Number.isFinite(Number(value)) ? Number(value) : value;
-      return '';
-    });
-    if (rest.trim()) return whole;
+  const element = /[ \t\r\n]*<(circle|line)([^<>]*)\/>/y;
+  for (let i = 0; i < 3; i++) {
+    const match = element.exec(content[2]);
+    if (!match) return false;
+    const shape = svgAttributes(match[1], match[2]);
+    if (!shape) return false;
     shapes.push(shape);
-    return '';
-  });
-  if (remaining.trim() || shapes.length!==3) return false;
+  }
+  if (!/^[ \t\r\n]*$/.test(content[2].slice(element.lastIndex))) return false;
   const wheels=shapes.filter(shape=>shape.tag==='circle').sort((left,right)=>left.cx-right.cx);
   const ground=shapes.find(shape=>shape.tag==='line');
   return wheels.length===2 && wheels.every((wheel,index)=>Object.keys(wheel).length===6 &&

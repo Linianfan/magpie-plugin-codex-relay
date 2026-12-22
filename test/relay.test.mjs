@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { Script } from 'node:vm';
 import assert from 'node:assert/strict';
@@ -10,9 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 
 import { newQuality, recordEvidence, evidenceState } from '../relay/evidence.mjs';
-import { RestRegistry, hasSufficientLunaEvidence, isStrongPartialLuna, topModelOf, hasFullSamples, decideRoundTopModel, idOf } from '../relay/rest.mjs';
+import { RestRegistry, REVOKED_REST_MS, hasSufficientLunaEvidence, isStrongPartialLuna, topModelOf, hasFullSamples, decideRoundTopModel, idOf } from '../relay/rest.mjs';
 import { Pool, snapshot, deduplicateCodexCards } from '../relay/pool.mjs';
 import { prepare, Monitor, isAudioUnsupportedError } from '../relay/protocol.mjs';
+import { evaluateResponse, runSuite } from '../relay/evaluate.mjs';
+import { reports } from '../relay/reports.mjs';
+import { tasks, version } from '../relay/suite.mjs';
 import { DATA_DIR } from '../relay/config.mjs';
 import {
   RELAY_PORT,
@@ -26,7 +30,7 @@ import {
 function createRelay(options) {
   const dir = dirname(options.rest.file);
   return createRelayImpl({
-    autoTestEnabled: false, autoTestFile: join(dir, 'auto-test.json'),
+    configDir: dir, dataDir: dir, cooldownFile: null, autoTestEnabled: false, autoTestFile: join(dir, 'auto-test.json'),
     ...options, testsFile: join(dir, 'tests.json'), fingerprintPort: options.port,
     continuationFile: join(dir, 'continuations.json')
   });
@@ -1382,6 +1386,7 @@ async function withFingerprintRelay(run) {
     if (req.url.startsWith('/v1/magpie/quotas/cards')) {
       return send({ data: state.cards ?? state.accounts.map(a => makeCard({ user: a.user, readAt: now() })) });
     }
+    if (req.url === '/v1/responses' && state.forward) return state.forward(res, req);
     if (req.url === '/') {
       await state.beforeToken?.();
       return res.end('<script>window.__FINGERPRINT__={"token":"mock"}</script>');
@@ -1389,8 +1394,10 @@ async function withFingerprintRelay(run) {
     if (req.method === 'POST' && req.url === '/api/jobs') {
       state.posts++;
       await state.beforeCreate?.();
+      if (state.createReply) return state.createReply(res);
       if (state.reject) res.statusCode = 503;
-      return send({ id: 'job-' + state.posts });
+      if (state.missingId) res.statusCode = 400;
+      return send(state.missingId ? {} : { id: 'job-' + state.posts });
     }
     if (req.url.startsWith('/api/jobs/')) return send(state.job);
     res.writeHead(404).end();
@@ -1403,7 +1410,8 @@ async function withFingerprintRelay(run) {
       port: upstream.address().port, rest, nowImpl: now, pool: new Pool({ now }),
       autoTestEnabled: true, interval: 60_000, restInterval: 60_000, autoTestTickMs: 60_000,
       continuationDelayMs: 60_000, disableAccount: async () => {}, enableAccount: async () => {},
-      syncRestProxies: async users => ({ isolatedUsers: users })
+      syncRestProxies: async users => ({ isolatedUsers: users }),
+      ...state.options
     });
     relay.server.listen(0, '127.0.0.1');
     await once(relay.server, 'listening');
@@ -1421,7 +1429,12 @@ async function withFingerprintRelay(run) {
     mkdirSync(join(dir, 'jobs'));
     upstream.listen(0, '127.0.0.1');
     await once(upstream, 'listening');
-    await run({ state, account, id, file, dir, manual, stats, restart });
+    const respond = audio => request('/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+      body: JSON.stringify({ model: 'gpt-6.3-astra',
+        input: audio ? [{ content: [{ type: 'input_audio', data: 'UklGRg==' }] }] : 'hello' })
+    });
+    await run({ state, account, id, file, dir, manual, stats, restart, respond });
   } finally {
     if (relay) await new Promise(resolve => relay.server.close(resolve));
     upstream.close();
@@ -1745,7 +1758,8 @@ async function withDashboard(token, run) {
   const elements = new Map();
   function get(id) {
     if (!elements.has(id)) elements.set(id, {
-      dataset: {}, children: [], querySelectorAll: () => [], addEventListener() {}, focus() {}
+      dataset: {}, children: [], querySelectorAll: () => [], focus() {}, classList: { remove() {} },
+      addEventListener(name, fn) { this['on' + name] = fn; }
     });
     return elements.get(id);
   }
@@ -2333,4 +2347,2859 @@ test('P3: page/boot.js redirects without fetch so Magpie sandbox CSP cannot bloc
   assert.equal(/\bfetch\s*\(/.test(boot), false);
   assert.match(boot, /location\.replace\(target\)/);
   assert.match(boot, /setTimeout\(/);
+});
+
+const astraModel = 'codex/gpt-6.3-astra';
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+test('P0-01 + P1-01: audio gate precedes queue drain and survives a failed disk write', async () => {
+  await withFingerprintRelay(async ({ state, account, restart, id, stats, manual, respond }) => {
+    const relay = await restart();
+    relay.rest.file = join(relay.rest.jobs, 'missing', 'rest.json');
+    writeFileSync(dirname(relay.rest.file), 'block mkdir');
+    let queued;
+    state.forward = res => {
+      queued = relay.pool.acquire({ model: astraModel }, AbortSignal.timeout(1000)).catch(e => e);
+      res.writeHead(400).end(JSON.stringify({ error: { code: 'unsupported_audio' } }));
+    };
+    assert.equal((await respond(true)).status, 400);
+    assert.equal((await queued).status, 503);
+    for (let i = 0; i < 40; i++) { if ((await stats()).tests.some(t => t.jobId === 'job-1')) break; await nextTurn(); }
+    assert.equal(state.posts, 1);
+    assert.equal((await stats()).audioVerifyHolds.length, 1);
+    assert.equal((await stats()).rest.length, 0);
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-5.6-luna', used_outputs: 3 } }] };
+    await relay.pollLunaTests();
+    assert.equal(relay.rest.get(id), null);
+    assert.equal(relay.pool.state(relay.pool.entries.get(id)), 'off');
+    assert.ok((await stats()).persistenceError);
+    assert.equal((await stats()).audioVerifyHolds.length, 1);
+    assert.equal((await manual()).status, 409);
+    assert.equal(state.posts, 1);
+    relay.rest.file = join(relay.rest.jobs, '..', 'rest.json');
+    await relay.sync();
+    assert.equal(relay.rest.get(id).kind, 'luna');
+    assert.equal(relay.rest.get(id).job, 'job-1');
+    assert.equal((await stats()).audioVerifyHolds.length, 0);
+    assert.equal((await stats()).restPersistError, '');
+  });
+});
+
+test('P0-02: expired custom route, related identity and stale pool cannot launch a manual job', async () => {
+  await withFingerprintRelay(async ({ state, account, restart, id, manual }) => {
+    state.options = { syncRestProxies: async users => ({ isolatedUsers: [], unisolatedUsers: users }) };
+    const { rest, pool, sync } = await restart();
+    rest.mark(id, account.user, {}, state.now - restDuration);
+    await sync();
+    assert.equal((await manual()).status, 409);
+    rest.remove(id);
+    rest.mark('abcdef012345', account.user, {});
+    assert.equal((await manual()).status, 409);
+    rest.remove('abcdef012345');
+    await sync();
+    pool.entries.get(id).user = 'foreign@example.org';
+    assert.equal((await manual()).status, 409);
+    pool.entries.delete(id);
+    assert.equal((await manual()).status, 409);
+    assert.equal(state.posts, 0);
+  });
+});
+
+test('P0-02: expired rest cards expose release without testing or dragging', async () => {
+  await withDashboard('', async ({ row, tick, get, button }) => {
+    Object.assign(row, { canRelease: true, remainingMs: 0 });
+    await tick();
+    assert.equal(button().dataset.release, row.id);
+    assert.deepEqual(get('rest-list').querySelectorAll('[data-test]'), []);
+    const html = readFileSync(new URL('../dashboard.html', import.meta.url), 'utf8');
+    assert.doesNotMatch(html.slice(html.indexOf('function renderRest('), html.indexOf('function render(s)')), /draggable|ondragstart/);
+  });
+});
+
+test('P0-03: corrupt and unreadable registries reject writes until explicitly reloaded', () => {
+  const dir = makeTempDir();
+  try {
+    const file = join(dir, 'rest.json');
+    const rest = new RestRegistry({ file, jobs: dir });
+    assert.equal(rest.loadState, 'missing');
+    for (const raw of ['{', '{}', '{"records":[{}]}', '{"records":[],"cleared":[]}']) {
+      writeFileSync(file, raw);
+      rest.load();
+      assert.equal(rest.loadState, 'corrupt');
+      assert.ok(rest.lastLoadError);
+      assert.equal(rest.persist(), false);
+      assert.throws(() => rest.mark('123abc', 'broken@example.org', {}), { status: 503 });
+      assert.equal(rest.records.size, 0);
+      assert.equal(readFileSync(file, 'utf8'), raw);
+    }
+    rest.file = dir;
+    rest.load();
+    assert.equal(rest.loadState, 'unreadable');
+    assert.equal(rest.persist(), false);
+    rest.file = file;
+    writeFixture(file, { records: [] });
+    rest.load();
+    assert.equal(rest.loadState, 'valid');
+    assert.equal(rest.lastLoadError, '');
+    assert.equal(rest.persist(), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-03 + 10.1: local config blackholes survive corrupt rest state and refresh', async () => {
+  await withFingerprintRelay(async ({ dir, state, account, restart, stats, manual }) => {
+    const file = join(dir, 'rest.json');
+    const proxy = join(dir, 'providers.json');
+    const key = account.user.toLowerCase();
+    writeFileSync(file, '{');
+    writeFixture(proxy, [{ id: 'codex', accountProxies: { [key]: REST_BLACKHOLE_PROXY } }]);
+    state.options = { syncRestProxies: syncMagpieRestProxies, configDir: dir };
+    const relay = await restart();
+    assert.equal((await stats()).accounts[0].state, 'off');
+    writeFixture(proxy, []);
+    await relay.sync();
+    const report = await stats();
+    assert.equal(report.restLoadState, 'corrupt');
+    assert.ok(report.restLoadError);
+    assert.equal(report.persistenceError, report.restLoadError);
+    assert.equal(report.restIsolated, false);
+    assert.equal(report.accounts[0].state, 'off');
+    assert.equal((await manual()).status, 409);
+    assert.equal(readFileSync(file, 'utf8'), '{');
+    let saves = 0;
+    state.options = { syncRestProxies: async () => { saves++; } };
+    const again = await restart();
+    assert.throws(() => again.rest.mark('123abc', account.user, {}), { status: 503 });
+    await again.sync();
+    assert.equal(saves, 0);
+  });
+});
+
+test('P1-01: mark, release and remove roll back storage failures and restore isolation', async () => {
+  await withRestRelay(async ({ state, post, rest, id, key, pool, sync, stats }) => {
+    const file = rest.file;
+    rest.cleared.set(key, { at: new Date(state.now - 1).toISOString(), job: 'old' });
+    assert.ok(rest.persist());
+    const fail = async action => {
+      const snapshot = structuredClone([rest.records, rest.cleared, rest.emailCounts]);
+      const disk = readFileSync(file, 'utf8');
+      rest.file = join(file, 'bad');
+      assert.equal((await post(action, { force: true })).status, 503);
+      assert.deepEqual([rest.records, rest.cleared, rest.emailCounts], snapshot);
+      assert.equal(readFileSync(file, 'utf8'), disk);
+      assert.ok((await stats()).restPersistError);
+      rest.file = file;
+    };
+    await fail('mark');
+    assert.equal(pool.state(pool.entries.get(id)), 'ready');
+    assert.equal((await post('mark')).status, 200);
+    await fail('release');
+    assert.equal(state.proxies[key], REST_BLACKHOLE_PROXY);
+    assert.equal(pool.state(pool.entries.get(id)), 'off');
+    state.accounts = [];
+    await sync();
+    await sync();
+    await fail('remove');
+    assert.equal(state.proxies[key], REST_BLACKHOLE_PROXY);
+  });
+});
+
+test('P1-02: proxy save includes edits made during authentication and snapshot recheck', async () => {
+  const dir = makeTempDir();
+  try {
+    const file = join(dir, 'providers.json');
+    writeFixture(join(dir, 'web-page.json'), { key: 'test' });
+    const write = routing => writeFixture(file, [{ id: 'codex', routing, accountProxies: { other: 'direct' } }]);
+    let saved;
+    const users = ['rest'];
+    Object.defineProperty(users, 0, { get() { write('rechecked'); return 'rest'; } });
+    await syncMagpieRestProxies(users, { configDir: dir, fetchImpl: async (url, options) => {
+      if (!options.body) {
+        write('after-auth');
+        return { headers: { getSetCookie: () => ['session=test'] } };
+      }
+      saved = JSON.parse(options.body);
+      return { ok: true };
+    } });
+    assert.equal(saved.routing, 'rechecked');
+    assert.deepEqual(saved.accountProxies, { other: 'direct', rest: REST_BLACKHOLE_PROXY });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-03 + P1-08: allowance 429 stays disabled until a fresh off then on', async () => {
+  const hold = Promise.withResolvers();
+  let now = Date.now();
+  const pool = new Pool({ now: () => now, disableAccount: () => hold.promise });
+  const a = makeAccount({ pin: 'codex/quota', user: 'quota@example.org' });
+  const id = idOf(a.pin);
+  const refresh = (on, seq) => pool.replace([{ ...a, on }], [makeCard({ user: a.user, readAt: now })], undefined, seq);
+  const state = () => pool.state(pool.entries.get(id));
+  refresh(true);
+  const lease = pool.pick({ model: astraModel });
+  const mon = new Monitor(429, {}, false);
+  mon.write(Buffer.from('{"error":{"code":"invalid_request_error","message":"out of its allowance"}}'));
+  const result = mon.finish();
+  assert.equal(result.httpStatus, 429);
+  assert.equal(result.status, 429);
+  assert.equal(result.accountQuota, true);
+  pool.release(lease, result);
+  assert.ok(pool.delay(id));
+  now += 60_000;
+  refresh(true);
+  assert.equal(state(), 'off');
+  const stale = ++pool.syncSeq;
+  hold.resolve();
+  await nextTurn();
+  refresh(false, stale);
+  refresh(true);
+  assert.equal(state(), 'off');
+  refresh(false);
+  refresh(true, stale);
+  assert.equal(state(), 'off');
+  refresh(true);
+  assert.equal(state(), 'ready');
+});
+
+test('P1-04: reservations exclude ordinary traffic through POST, restart and terminal state', async () => {
+  await withFingerprintRelay(async ({ state, account, id, manual, restart }) => {
+    let relay = await restart();
+    const held = Promise.withResolvers(), entered = Promise.withResolvers();
+    state.beforeCreate = () => { entered.resolve(); return held.promise; };
+    const posting = manual();
+    try {
+      await Promise.race([entered.promise, posting.then(() => assert.fail('no POST'))]);
+      assert.equal(relay.pool.pick({ model: astraModel }), undefined);
+      assert.equal(relay.pool.state(relay.pool.entries.get(id)), 'busy');
+    } finally {
+      held.resolve();
+      await posting;
+    }
+    assert.equal(relay.pool.reservations.size, 1);
+    relay = await restart();
+    assert.equal(relay.pool.pick({ model: astraModel }), undefined);
+    const queued = relay.pool.acquire({ model: astraModel }, AbortSignal.timeout(1500));
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-6.3-astra', used_outputs: 3 } }] };
+    await relay.pollLunaTests();
+    const lease = await queued;
+    assert.equal(lease.id, id);
+    assert.equal((await manual()).status, 409);
+    relay.pool.release(lease, { status: 200 });
+    assert.equal(relay.pool.reservations.size, 0);
+  });
+});
+
+test('P1-04: rejected POST, queued timeout and revocation release the reservation', async () => {
+  await withFingerprintRelay(async ({ state, account, restart, manual, dir }) => {
+    let relay = await restart();
+    state.reject = true;
+    assert.equal((await manual()).status, 503);
+    assert.equal(relay.pool.reservations.size, 0);
+    state.reject = false;
+    assert.equal((await manual()).status, 202);
+    writeFixture(join(dir, 'tests.json'), { tests: [{ ...relay.getTests()[0], state: 'queued' }] });
+    relay = await restart();
+    assert.equal(relay.pool.reservations.size, 1);
+    state.now += 20 * 60_000 + 1;
+    await relay.sync();
+    await relay.pollLunaTests();
+    assert.equal(relay.pool.reservations.size, 0);
+    assert.equal((await manual()).status, 202);
+    account.on = false;
+    await relay.sync();
+    assert.equal(relay.pool.reservations.size, 0);
+    assert.equal((await manual()).status, 409);
+  });
+});
+
+test('P1-05: text requests and unsupported audio formats never isolate Astra', async () => {
+  assert.equal(isAudioUnsupportedError('unsupported_audio_format', 'Unsupported audio format'), false);
+  assert.equal(isAudioUnsupportedError('invalid_request_error', 'This model does not support the audio codec'), false);
+  for (const code of ['unsupported_audio', 'model_cannot_accept_audio', 'audio_not_supported']) {
+    assert.equal(isAudioUnsupportedError(code), true);
+  }
+  await withFingerprintRelay(async ({ state, restart, respond, stats }) => {
+    await restart();
+    for (const [audio, code] of [[false, 'unsupported_audio'], [true, 'unsupported_audio_format']]) {
+      state.forward = res => res.writeHead(400).end(JSON.stringify({ error: { code } }));
+      assert.equal((await respond(audio)).status, 400);
+    }
+    assert.equal((await stats()).audioRejects, 0);
+  });
+});
+
+test('P1-06: invalid JSON, failed envelopes and unfinished SSE cannot teach affinity or quality', () => {
+  const pool = new Pool();
+  const a = makeAccount({ pin: 'codex/bad', user: 'bad@example.org' });
+  for (const [stream, text] of [[false, ''], [false, '{'], [false, '{"status":"failed"}'],
+    [false, '{"error":{"message":"bad"}}'], [true, 'data: {"type":"response.created","response":{"id":"resp_x"}}\n\ndata: [DONE]\n\n'],
+    [true, 'data: {bad}\n\ndata: {"type":"response.completed"}\n\n']]) {
+    pool.replace([a], [makeCard({ user: a.user, readAt: Date.now() })]);
+    pool.pauses.clear();
+    const lease = pool.pick({ model: astraModel, session: 'session' });
+    const monitor = new Monitor(200, { 'openai-model': 'gpt-6.3-astra' }, stream);
+    monitor.write(Buffer.from(text));
+    const result = monitor.finish();
+    assert.ok(result.failed || result.incomplete, text);
+    pool.release(lease, result);
+    assert.equal(pool.sticky.size, 0);
+    assert.equal(pool.quality.size, 0);
+  }
+});
+
+test('P1-07: SSE merges data fields with split CRLF, CR and LF and discards oversized events', () => {
+  for (const nl of ['\r\n', '\r', '\n']) {
+    const monitor = new Monitor(200, {}, true);
+    const body = [': ping', 'event: response.completed', 'data: {"type":"response.completed",',
+      'data: "response":{"id":"resp_ok","model":"gpt-6.3-astra"}}', '', 'data: [DONE]', '', ''].join(nl);
+    for (const byte of Buffer.from(body)) monitor.write(Buffer.from([byte]));
+    const result = monitor.finish();
+    assert.equal(result.response, 'resp_ok');
+    assert.equal(result.status, 200);
+    assert.ok(!result.observationError);
+  }
+  const monitor = new Monitor(200, {}, true);
+  for (let i = 0; i < 3; i++) monitor.write(Buffer.from('data: ' + 'x'.repeat(1024 * 1024) + '\n'));
+  monitor.write(Buffer.from('data: {"type":"response.completed","response":{"id":"resp_bad"}}\n\ndata: [DONE]\n\n'));
+  const result = monitor.finish();
+  assert.ok(result.observationError);
+  assert.equal(result.response, undefined);
+  assert.notEqual(result.status, 200);
+  const chat = new Monitor(200, {}, true);
+  chat.write(Buffer.from('data: {"object":"chat.completion.chunk","choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+  assert.equal(chat.finish().status, 200);
+});
+
+test('P1-08 + P1-09: small 529 retries once, large 529 streams before EOF without replay', async () => {
+  await withFingerprintRelay(async ({ state, restart, respond }) => {
+    state.accounts.push(makeAccount({ pin: 'codex/spare', user: 'spare@example.org' }));
+    const { pool } = await restart();
+    let calls = 0;
+    state.forward = res => ++calls === 1
+      ? res.writeHead(529).end('{"error":{"code":"invalid_request_error"}}')
+      : res.end('{"id":"resp_ok"}');
+    assert.equal((await respond(false)).status, 200);
+    assert.equal(calls, 2);
+    pool.pauses.clear();
+    const bytes = Buffer.alloc(1024 * 1024 + 1, 'a');
+    let upstream;
+    state.forward = res => { calls++; upstream = res; res.writeHead(529); res.write(bytes); };
+    try {
+      const response = await respond(false);
+      assert.equal(response.status, 529);
+      upstream.end('tail');
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.concat([bytes, Buffer.from('tail')]));
+      assert.equal(calls, 3);
+    } finally {
+      upstream?.end();
+    }
+  });
+});
+
+test('P1-10: replayed jobs cannot add votes or repeat isolation across a restart', async () => {
+  await withFingerprintRelay(async ({ restart, state, account, id, file }) => {
+    let relay = await restart();
+    const partial = { id, user: account.user, jobId: 'a', state: 'completed', prediction: 'gpt-5.6-luna', usedOutputs: 2 };
+    await relay.handleCompletedTest({ ...partial });
+    relay = await restart();
+    await relay.handleCompletedTest({ ...partial });
+    const rounds = JSON.parse(readFileSync(file, 'utf8')).rounds;
+    assert.equal(rounds[id].runs.length, 1);
+    const full = { ...partial, jobId: 'b', usedOutputs: 3 };
+    await relay.handleCompletedTest({ ...full });
+    const original = relay.rest.get(id);
+    assert.ok(original);
+    state.now += 1000;
+    await relay.handleCompletedTest({ ...full });
+    assert.equal(relay.rest.get(id), original);
+    relay = await restart();
+    await relay.handleCompletedTest({ ...full });
+    assert.equal(relay.rest.get(id).restSince, original.restSince);
+  });
+});
+
+test('P1-11: only Astra targets count and three samples without a prediction stay undecided', async () => {
+  await withFingerprintRelay(async ({ state, restart, account, id, manual }) => {
+    const relay = await restart();
+    const complete = async (model, prediction) => {
+      assert.equal((await manual()).status, 202);
+      state.job = { state: 'completed', results: [{ state: 'completed',
+        target: { model, account: account.user }, analysis: { prediction, used_outputs: 3 } }] };
+      await relay.pollLunaTests();
+      return relay.getTests()[0];
+    };
+    const wrong = await complete('other', 'gpt-5.6-luna');
+    assert.equal(wrong.error, 'target_model_mismatch');
+    assert.equal(wrong.prediction, null);
+    assert.equal(relay.rest.get(id), null);
+    const pending = await complete(astraModel, null);
+    assert.equal(pending.continuation.pending, true);
+    assert.equal(pending.roundVerdict, null);
+    assert.equal((await complete('gpt-6.3-astra', 'gpt-6.3-astra')).roundVerdict.decided, true);
+  });
+});
+
+test('P1-12: close during token lookup aborts dispatch and prevents later POSTs', async () => {
+  await withFingerprintRelay(async ({ state, restart }) => {
+    const relay = await restart();
+    const entered = Promise.withResolvers(), hold = Promise.withResolvers();
+    state.beforeToken = () => { entered.resolve(); return hold.promise; };
+    const run = relay.maybeRunAutoLunaTest();
+    await Promise.race([entered.promise, run.then(() => assert.fail('token lookup skipped'))]);
+    await new Promise(resolve => relay.server.close(resolve));
+    hold.resolve();
+    assert.equal(await run, null);
+    assert.equal(await relay.maybeRunAutoLunaTest(), null);
+    assert.equal(state.posts, 0);
+    assert.equal(relay.pool.reservations.size, 0);
+  });
+});
+
+test('P1-14: release rejects non-boolean force and retest before side effects', async () => {
+  await withRestRelay(async ({ post, rest, account, id, state }) => {
+    rest.mark(id, account.user, {});
+    for (const key of ['force', 'retest']) {
+      for (const value of ['false', 0, 1, null, []]) {
+        assert.equal((await post('release', { force: true, [key]: value })).status, 400);
+      }
+    }
+    assert.deepEqual(state.calls, []);
+    assert.ok(rest.get(id));
+  });
+});
+
+function isolatedHost(run, setup = '') {
+  const dir = makeTempDir();
+  try {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', setup + 'await (' + run.toString() + ')()'], {
+      cwd: new URL('../', import.meta.url), encoding: 'utf8', timeout: 10000,
+      env: { ...process.env, USERPROFILE: dir, HOME: dir, MAGPIE_RELAY_DATA_DIR: dir,
+        MAGPIE_RELAY_REST_FILE: '', MAGPIE_RELAY_TESTS_FILE: '', MAGPIE_RELAY_AUTO_TEST_FILE: '' }
+    });
+    assert.equal(result.status, 0, String(result.error || result.stderr));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('P1-12 + P1-15: single startup, failed listen recovery and non-OK relay impostor', () => {
+  isolatedHost(async () => {
+    const { default: http } = await import('node:http');
+    const { default: assert } = await import('node:assert/strict');
+    const blocker = http.createServer();
+    await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
+    process.env.CODEX_RELAY_PORT = String(blocker.address().port);
+    let checks = 0;
+    globalThis.fetch = async url => {
+      if (!url.endsWith('/stats')) return Response.json({ data: [] });
+      checks++;
+      return Response.json({ service: 'magpie-relay' }, { status: 503 });
+    };
+    const { ensureLocalRelay } = await import('./relay-entry.mjs');
+    const listen = http.Server.prototype.listen;
+    const attempts = [];
+    http.Server.prototype.listen = function (...args) { attempts.push(this); return listen.apply(this, args); };
+    const failed = await Promise.allSettled([ensureLocalRelay(), ensureLocalRelay()]);
+    assert.deepEqual(failed.map(r => r.reason?.code), ['EADDRINUSE', 'EADDRINUSE']);
+    assert.equal(checks, 1);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].listening, false);
+    await new Promise(resolve => blocker.close(resolve));
+    await Promise.all([ensureLocalRelay(), ensureLocalRelay()]);
+    await ensureLocalRelay();
+    assert.equal(checks, 2);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[1].listening, true);
+    await new Promise(resolve => attempts[1].close(resolve));
+  });
+});
+
+test('P1-13: an interrupted confirmation body stays inside the page request handler', () => {
+  isolatedHost(async () => {
+    const { default: http } = await import('node:http');
+    const { default: assert } = await import('node:assert/strict');
+    const { startCodexRelayPage } = await import('./service.mjs');
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+    const { server } = startCodexRelayPage();
+    await new Promise(resolve => server.once('listening', resolve));
+    const handle = server.listeners('request')[0];
+    const host = '127.0.0.1:' + server.address().port;
+    const req = { url: '/evaluation', method: 'POST', headers: { host, origin: 'http://' + host,
+      'content-type': 'text/plain', 'content-length': '36' },
+      async *[Symbol.asyncIterator]() { throw new Error('interrupted'); } };
+    let status, data;
+    const res = { writeHead(code) { status = code; }, end(body) { data = JSON.parse(body); } };
+    await handle(req, res);
+    assert.equal(status, 503);
+    assert.deepEqual(data, { error: 'relay_unavailable' });
+    await new Promise(resolve => server.close(resolve));
+  });
+});
+
+test('P1-01: a recovered mark and release clear only the failed audio hold', async () => {
+  await withFingerprintRelay(async ({ state, account, id, restart, stats, respond }) => {
+    state.options = { autoTestEnabled: false };
+    const relay = await restart();
+    const { rest, server, pool } = relay;
+    const file = rest.file;
+    writeFileSync(file, '{"records":[]}');
+    rest.file = join(file, 'bad');
+    state.forward = res => res.writeHead(400).end('{"error":{"code":"audio_not_supported"}}');
+    assert.equal((await respond(true)).status, 400);
+    for (let i = 0; i < 40; i++) { if ((await stats()).tests.some(t => t.jobId === 'job-1')) break; await nextTurn(); }
+    assert.equal(state.posts, 1);
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-5.6-luna', used_outputs: 3 } }] };
+    await relay.pollLunaTests();
+    assert.ok((await stats()).restPersistError);
+    assert.equal((await stats()).audioVerifyHolds.length, 1);
+    rest.file = file;
+    await relay.sync();
+    assert.equal(rest.get(id).kind, 'luna');
+    assert.equal((await stats()).audioVerifyHolds.length, 0);
+    assert.equal((await stats()).restPersistError, '');
+    const post = action => fetch('http://127.0.0.1:' + server.address().port + '/rest/' + action, {
+      method: 'POST', headers: { 'content-type': 'application/json',
+        [action === 'mark' ? 'x-confirm-rest' : 'x-confirm-release']: '1' },
+      body: JSON.stringify({ id, force: true, retest: false })
+    });
+    assert.equal((await post('mark')).status, 200);
+    assert.equal(pool.state(pool.entries.get(id)), 'off');
+    assert.equal((await post('release')).status, 200);
+    assert.equal(pool.state(pool.entries.get(id)), 'ready');
+    assert.equal((await stats()).restPersistError, '');
+  });
+});
+
+test('10.1: provider refresh uses only the injected configuration directory', async () => {
+  await withFingerprintRelay(async ({ dir, state, account, restart, stats, manual }) => {
+    state.options = { syncRestProxies: syncMagpieRestProxies, configDir: dir };
+    const { sync } = await restart();
+    assert.equal((await stats()).accounts[0].state, 'ready');
+    writeFixture(join(dir, 'providers.json'), { providers: [
+      { id: 'codex', accountProxies: { [account.user]: REST_BLACKHOLE_PROXY } }
+    ] });
+    await sync();
+    assert.equal((await stats()).accounts[0].state, 'off');
+    assert.equal((await manual()).status, 409);
+    assert.equal(state.posts, 0);
+  });
+});
+
+test('P1-04 + P1-10: zero-delay continuation can reserve the account after terminal handling', async () => {
+  await withFingerprintRelay(async ({ state, account, restart, manual }) => {
+    state.options = { continuationDelayMs: 0 };
+    const relay = await restart();
+    assert.equal((await manual()).status, 202);
+    const entered = Promise.withResolvers();
+    state.beforeCreate = () => entered.resolve();
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-6.3-astra', used_outputs: 1 } }] };
+    await relay.pollLunaTests();
+    const abort = AbortSignal.timeout(1500);
+    await Promise.race([entered.promise, once(abort, 'abort').then(() => assert.fail('continuation did not start'))]);
+    assert.equal(state.posts, 2);
+    assert.equal(relay.pool.reservations.size, 1);
+    while (relay.getTests().length < 2 && !abort.aborted) await nextTurn();
+    assert.equal(relay.getTests()[0].jobId, 'job-2');
+  });
+});
+
+test('P1-09: client abort during oversized 529 drains the lease without a retry', async () => {
+  await withFingerprintRelay(async ({ state, restart, respond }) => {
+    state.accounts.push(makeAccount({ pin: 'codex/spare', user: 'spare@example.org' }));
+    const { pool } = await restart();
+    const closed = Promise.withResolvers();
+    let calls = 0;
+    state.forward = res => {
+      calls++;
+      res.once('close', () => closed.resolve());
+      res.writeHead(529);
+      res.write(Buffer.alloc(4 * 1024 * 1024));
+    };
+    const response = await respond(false);
+    await response.body.cancel();
+    await Promise.race([closed.promise, once(AbortSignal.timeout(2000), 'abort').then(() => assert.fail('upstream stuck'))]);
+    await nextTurn();
+    assert.equal(calls, 1);
+    assert.ok([...pool.metrics.values()].every(m => m.active === 0));
+  });
+});
+
+test('P2-01: mixed windows use the same cost for ranking and service time, preserving affinity', () => {
+  const pool = new Pool();
+  const accounts = ['dual','weekly'].map(user => makeAccount({ user, pin: 'codex/' + user }));
+  const cards = accounts.map(({ user }) => makeCard({ user, readAt: Date.now(), short: 2, week: user === 'dual' ? 96 : 30 }));
+  cards[1].windows.shift();
+  pool.replace(accounts, cards);
+  const job = { model: astraModel, session: 'session' };
+  const first = pool.pick(job);
+  assert.equal(first.pin, accounts[0].pin);
+  assert.equal(pool.metrics.get(first.id).finish, 1.02);
+  pool.release(first, { status: 200, response: 'resp_owner' });
+  for (const request of [job, { model: astraModel, previous: 'resp_owner' }]) {
+    const next = pool.pick(request);
+    assert.equal(next.id, first.id);
+    assert.ok(next.affinity);
+    pool.release(next, { status: 200 });
+  }
+});
+
+test('P2-01: new and returning accounts start at the live floor, a zero cannot monopolize requests', () => {
+  const pool = new Pool();
+  const accounts = ['old','new'].map(user => makeAccount({ user, pin: 'codex/' + user }));
+  const cards = accounts.map(({ user }) => makeCard({ user, readAt: Date.now(), short: 0 }));
+  const pick = () => {
+    const lease = pool.pick({ model: astraModel });
+    pool.release(lease, { status: 200 });
+    return lease.pin;
+  };
+  pool.replace(accounts.slice(0,1), cards);
+  for (let i = 0; i < 100; i++) pick();
+  pool.replace(accounts, cards);
+  const metric = pool.metrics.get(idOf(accounts[1].pin));
+  assert.equal(metric.finish, 100);
+  metric.finish = 0;
+  assert.equal(new Set(Array.from({length: 4}, pick)).size, 2);
+  pool.replace([accounts[0], {...accounts[1], on: false}], cards);
+  for (let i = 0; i < 50; i++) pick();
+  pool.replace(accounts, cards);
+  assert.equal(metric.finish, pool.metrics.get(idOf(accounts[0].pin)).finish);
+  assert.equal(new Set(Array.from({length: 4}, pick)).size, 2);
+});
+
+test('P2-02: 529 retries a spare declaring the fully qualified model exactly once', async () => {
+  await withFingerprintRelay(async ({ state, restart, respond }) => {
+    state.accounts.push(makeAccount({ pin: 'codex/spare', user: 'spare@example.org', models: [astraModel] }));
+    await restart();
+    const pins = [];
+    state.forward = (res, req) => {
+      pins.push(req.headers['x-magpie-account']);
+      if (pins.length === 1) return res.writeHead(529).end('{}');
+      res.end('{"id":"resp_ok"}');
+    };
+    assert.equal((await respond(false)).status, 200);
+    assert.deepEqual(pins, state.accounts.map(a => a.pin));
+  });
+});
+
+test('P2-03: nested retry hints ignore invalid numbers and cap all sources at one day', () => {
+  const retry = (headers, error = {}) => {
+    const monitor = new Monitor(429, headers, false);
+    monitor.observe({ error });
+    return monitor.result.retryMs;
+  };
+  assert.equal(retry({}, { headers: { 'Retry-After': '1.5', 'Retry-After-Ms': '1800' } }), 1800);
+  assert.equal(retry({}, { headers: null, resets_in_seconds: -4, retry_after: 2 }), 2000);
+  assert.equal(retry({ 'retry-after-ms': 'Infinity' }, { retry_after: 'NaN' }), 0);
+  for (const headers of [{ 'retry-after': '1e300' }, { 'retry-after-ms': '1e25' },
+    { 'Retry-After': new Date(Date.now() + 3 * 86400000).toUTCString() }]) {
+    assert.equal(retry(headers), 86400000);
+  }
+  for (const name of ['resets_in_seconds', 'retry_after']) {
+    assert.equal(retry({}, { [name]: 1e308 }), 86400000);
+    assert.equal(retry({}, { [name]: Infinity }), 0);
+  }
+  const pool = new Pool({ now: () => 123, restored: { all: 1e100 } });
+  assert.equal(pool.delay('all'), 86400000);
+  for (const ms of [NaN, Infinity, -1, 1e100]) {
+    pool.pause('all', ms);
+    assert.equal(pool.pauses.get('all'), 86400123);
+  }
+});
+
+function relayPost(server, path, body, extra = {}) {
+  return fetch('http://127.0.0.1:' + server.address().port + path, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-confirm-test': '1',
+      'x-confirm-rest': '1', 'x-confirm-release': '1', authorization: 'Bearer test', ...extra },
+    body, signal: AbortSignal.timeout(5000)
+  });
+}
+
+test('P2-04: admin wire and decoded bodies are limited, audio retains the model budget, malformed UTF-8 fails', async () => {
+  const { gzipSync } = await import('node:zlib');
+  await withFingerprintRelay(async ({ state, restart, id }) => {
+    const { server } = await restart();
+    let forwards = 0;
+    state.forward = res => { forwards++; res.end('{"id":"resp_ok"}'); };
+    const padding = 'A'.repeat(65536);
+    const body = JSON.stringify({ enabled: false, id, padding });
+    for (const path of ['/test/auto','/test/luna','/rest/mark','/rest/release','/rest/remove']) {
+      assert.equal((await relayPost(server, path, body)).status, 413);
+      assert.equal((await relayPost(server, path, gzipSync(body), { 'content-encoding': 'gzip' })).status, 413);
+    }
+    const bad = Buffer.concat([Buffer.from('{"model":"gpt-6.3-astra","enabled":false,"input":"'),
+      Buffer.from([0xc3, 0x28]), Buffer.from('"}')]);
+    for (const path of ['/test/auto','/v1/responses']) assert.equal((await relayPost(server, path, bad)).status, 400);
+    assert.equal(forwards, 0);
+    const audio = JSON.stringify({ model: astraModel, input: [{ content: [{ type: 'input_audio', data: padding }] }] });
+    assert.equal((await relayPost(server, '/v1/responses', audio)).status, 200);
+    assert.equal(forwards, 1);
+  });
+});
+
+test('P2-05: ambiguous prefixes never dispatch or modify rest, complete IDs isolate only their owner', async () => {
+  await withFingerprintRelay(async ({ state, restart, stats }) => {
+    state.accounts = [735, 2947].map(n => makeAccount({ pin: 'codex/collision-' + n, user: n + '@example.org' }));
+    const ids = state.accounts.map(a => idOf(a.pin));
+    const short = ids[0].slice(0, 6);
+    assert.equal(ids[1].slice(0, 6), short);
+    const { server } = await restart();
+    const post = (action, data) => relayPost(server, '/rest/' + action, JSON.stringify(data));
+    await nextTurn();
+    const reject = async path => {
+      const res = await relayPost(server, path, JSON.stringify({ id: short, force: true }));
+      assert.equal(res.status, 409);
+      assert.equal((await res.json()).error.code, 'ambiguous_account_id');
+    };
+    await reject('/test/luna');
+    await reject('/rest/mark');
+    assert.equal((await post('mark', { id: ids[1] })).status, 200);
+    await reject('/rest/release');
+    await reject('/rest/remove');
+    const rows = (await stats()).accounts;
+    assert.deepEqual(rows.map(a => a.id), [short, short]);
+    assert.deepEqual(rows.map(a => a.fullId), ids);
+    assert.deepEqual(rows.map(a => Boolean(a.lunaMarked)), [false, true]);
+    assert.equal((await relayPost(server, '/test/luna', JSON.stringify({ id: ids[0] }))).status, 202);
+    assert.equal((await stats()).tests[0].id, ids[0]);
+    assert.equal((await post('release', { id: ids[1], force: true, retest: false })).status, 200);
+  });
+});
+
+test('P2-05: cards, drag targets, actions and latest results use full IDs even with identical short IDs', async () => {
+  await withDashboard('', async ({ get, stats, tick }) => {
+    const ids = ['abcdef000001', 'abcdef000002'];
+    stats.accounts = ids.map(fullId => ({ id: 'abcdef', fullId, state: 'ready', week: 10 }));
+    stats.tests = [{ id: ids[1], jobId: 'second-only', state: 'completed' }];
+    get('filter').value = 'all';
+    const cards = ids.map(id => ({ dataset: { id }, querySelector: () => ({}) }));
+    get('pool').children.push(...cards);
+    await tick();
+    assert.deepEqual(cards.map(c => c.dataset.account), ids);
+    const html = get('luna-list').innerHTML;
+    for (const id of ids) for (const attr of ['account','test','mark-rest']) assert.ok(html.includes('data-' + attr + '="' + id + '"'));
+    assert.equal(html.match(/second-only/g)?.length, 1);
+  });
+});
+
+test('P2-06: bad runtime files are reported, preserved after writes and never opt into automatic tests', async () => {
+  await withFingerprintRelay(async ({ state, dir, restart, stats, manual, respond }) => {
+    const cooldownFile = join(dir, 'cooldown.json');
+    state.options = { autoTestEnabled: undefined, cooldownFile, pool: undefined };
+    state.now = Date.now();
+    const names = ['auto-test.json', 'tests.json', 'cooldown.json'];
+    for (const name of names) writeFileSync(join(dir, name), '{bad');
+    const relay = await restart();
+    const info = await stats();
+    assert.equal(info.autoTest.enabled, false);
+    assert.ok(info.autoTest.loadError && info.testsLoadError && info.cooldownLoadError);
+    assert.ok(info.persistenceError);
+    assert.equal(await relay.maybeRunAutoLunaTest(), null);
+    state.forward = res => res.end('{"id":"resp_test"}');
+    assert.equal((await respond(false)).status, 200);
+    assert.equal((await manual()).status, 202);
+    for (const name of names) assert.equal(readFileSync(join(dir, name), 'utf8'), '{bad');
+  });
+});
+
+test('P2-06: plugin startup uses one custom directory even with a broken cooldown file', () => {
+  isolatedHost(async () => {
+    const { default: http } = await import('node:http');
+    const { default: assert } = await import('node:assert/strict');
+    const { mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { DATA_DIR } = await import('./relay/config.mjs');
+    const dir = join(DATA_DIR, 'custom');
+    mkdirSync(dir);
+    for (const name of ['cooldown.json','tests.json','rest.json','continuations.json']) writeFileSync(join(dir, name), '{bad');
+    writeFileSync(join(dir, 'auto-test.json'), '{"enabled":false}');
+    const request = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({ data: [] });
+    const listen = http.Server.prototype.listen;
+    let server;
+    http.Server.prototype.listen = function () { server = this; return listen.call(this, 0, '127.0.0.1'); };
+    const { ensureLocalRelay } = await import('./relay-entry.mjs');
+    await ensureLocalRelay({ dataDir: dir });
+    try {
+      const stats = await (await request('http://127.0.0.1:' + server.address().port + '/stats')).json();
+      assert.equal(stats.autoTest.enabled, false);
+      assert.equal(stats.autoTest.loadError, '');
+      assert.ok(stats.cooldownLoadError && stats.testsLoadError && stats.restLoadError && stats.continuationLoadError);
+      assert.equal(readFileSync(join(dir, 'cooldown.json'), 'utf8'), '{bad');
+    } finally { await new Promise(resolve => server.close(resolve)); }
+  });
+});
+
+test('P2-07: locks survive live owners, expire only after death and age, refresh and invalidate reports immediately', () => {
+  isolatedHost(async () => {
+    const { default: assert } = await import('node:assert/strict');
+    const { existsSync, mkdirSync, writeFileSync, readFileSync, utimesSync } = await import('node:fs');
+    const { spawnSync } = await import('node:child_process');
+    const { join } = await import('node:path');
+    const { DATA_DIR } = await import('./relay/config.mjs');
+    const { reports } = await import('./relay/reports.mjs');
+    const { runSuite } = await import('./relay/evaluate.mjs');
+    const dir = join(DATA_DIR, 'reports');
+    mkdirSync(dir);
+    const file = join(dir, 'evaluation.lock');
+    const old = Date.now() - 3600000;
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    assert.ok(dead > 0);
+    const read = () => JSON.parse(readFileSync(file, 'utf8'));
+    const put = (pid, time) => writeFileSync(file, JSON.stringify({ pid, startedAt: time, updatedAt: time, instanceId: 'other' }));
+    globalThis.fetch = async () => Response.json({ healthy: false });
+    for (const [pid, at] of [[process.pid, old], [dead, Date.now()]]) {
+      put(pid, at);
+      assert.equal(reports().lockAt, at);
+      await assert.rejects(async () => runSuite(), /evaluation_running/);
+      assert.equal(read().instanceId, 'other');
+    }
+    put(dead, old);
+    assert.equal(reports().lockAt, null);
+    let pulse;
+    const interval = globalThis.setInterval;
+    globalThis.setInterval = (fn, ms) => { pulse = fn; return interval(fn, ms); };
+    const hold = Promise.withResolvers();
+    globalThis.fetch = () => hold.promise;
+    const running = runSuite();
+    const first = read();
+    assert.equal(first.pid, process.pid);
+    assert.ok(first.instanceId && first.startedAt && first.updatedAt >= first.startedAt);
+    assert.equal(reports().lockAt, first.startedAt);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    pulse();
+    assert.ok(read().updatedAt > first.updatedAt);
+    hold.resolve(Response.json({ healthy: false }));
+    await running;
+    assert.ok(!existsSync(file));
+    assert.equal(reports().lockAt, null);
+    assert.ok(reports().runs[0].finished);
+    writeFileSync(file, '{"pi');
+    utimesSync(file, new Date(old), new Date(old));
+    await runSuite();
+    assert.ok(!existsSync(file));
+    const otherRun = runSuite();
+    put(process.pid, Date.now());
+    await otherRun;
+    assert.equal(read().instanceId, 'other');
+  });
+});
+
+test('P2-07: sandbox evaluation and Relay share one run and prevent overlapping automatic fingerprints', () => {
+  isolatedHost(async () => {
+    const { default: http } = await import('node:http');
+    const { default: assert } = await import('node:assert/strict');
+    const { once } = await import('node:events');
+    const { DATA_DIR } = await import('./relay/config.mjs');
+    const { createRelay } = await import('./relay/server.mjs');
+    const { startCodexRelayPage } = await import('./service.mjs');
+    const request = globalThis.fetch;
+    const hold = Promise.withResolvers();
+    const user = 'test@example.org';
+    let jobs = 0;
+    const relay = createRelay({ dataDir: DATA_DIR, autoTestEnabled: true,
+      startTestImpl: async () => { jobs++; }, syncRestProxies: async () => ({ isolatedUsers: [] }) });
+    const start = async server => {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      return 'http://127.0.0.1:' + server.address().port;
+    };
+    let base;
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/accounts')) return Response.json({ data: [{ user, on: true, kind: 'account',
+        provider: 'codex', pin: 'codex/test', models: ['gpt-6.3-astra'] }] });
+      if (path.endsWith('/cards')) return Response.json({ data: [{ user, provider: 'codex',
+        readAt: new Date().toISOString(), windows: [{ name: '7 days', used: 1 }] }] });
+      if (path === '/stats' && relay.server.listening && init.signal && waiting) return hold.promise;
+      if (path === '/evaluation' && init.method === 'POST') {
+        assert.equal(init.headers.origin, new URL(url).origin);
+        init.headers.origin = base;
+      }
+      return request(base + path, init);
+    };
+    let waiting = false;
+    base = await start(relay.server);
+    await relay.sync();
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+    const { server } = startCodexRelayPage();
+    await once(server, 'listening');
+    const page = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const html = await (await request(page)).text();
+      const token = html.match(/name="relay-view" content="([^"]+)"/)[1];
+      const post = () => request(page + '/evaluation', { method: 'POST', body: token,
+        headers: { origin: 'null', 'content-type': 'text/plain' }, signal: AbortSignal.timeout(3000) });
+      const stats = async () => (await request(base + '/stats')).json();
+      await (await request(page + '/stats')).text();
+      // Only the suite's capacity check should wait. Keep Relay discovery independent.
+      const dispatch = globalThis.fetch;
+      globalThis.fetch = (url, init) => {
+        if (new URL(url).pathname === '/stats' && init?.redirect !== 'error') return request(base + '/stats');
+        return dispatch(url, init);
+      };
+      waiting = true;
+      const result = await post();
+      assert.equal(result.status, 202);
+      assert.deepEqual(await result.json(), { accepted: true });
+      assert.equal((await stats()).evaluating, true);
+      assert.equal((await (await request(page + '/evaluation')).json()).running, true);
+      assert.equal((await post()).status, 409);
+      await relay.maybeRunAutoLunaTest();
+      assert.equal(jobs, 0);
+      hold.resolve(Response.json({ healthy: false }));
+      for (let i = 0; i < 20 && (await stats()).evaluating; i++) await new Promise(resolve => setImmediate(resolve));
+      assert.equal((await stats()).evaluating, false);
+      await relay.maybeRunAutoLunaTest();
+      assert.equal(jobs, 1);
+    } finally {
+      hold.resolve(Response.json({ healthy: false }));
+      await Promise.all([server, relay.server].map(s => new Promise(resolve => s.close(resolve))));
+    }
+  });
+});
+
+test('P2-08: concurrent page hosts share a single complete token and sandbox reads cannot authorize writes', () => {
+  isolatedHost(async () => {
+    const { default: http } = await import('node:http');
+    const { default: assert } = await import('node:assert/strict');
+    const { readFileSync, readdirSync, existsSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { DATA_DIR } = await import('./relay/config.mjs');
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const dir = join(DATA_DIR, 'page');
+    async function pageHost() {
+      const { default: http } = await import('node:http');
+      const { startCodexRelayPage } = await import('./service.mjs');
+      const listen = http.Server.prototype.listen;
+      http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+      const { server } = startCodexRelayPage({ dataDir: process.argv[1] });
+      await new Promise(resolve => server.once('listening', resolve));
+      const html = await (await fetch('http://127.0.0.1:' + server.address().port)).text();
+      console.log(html.match(/name="relay-view" content="([^"]+)"/)[1]);
+      server.close();
+    }
+    const hosts = await Promise.all(Array.from({ length: 4 }, () => promisify(execFile)(process.execPath,
+      ['--input-type=module', '-e', 'await (' + pageHost.toString() + ')()', dir])));
+    const saved = readFileSync(join(dir, 'page-token.txt'), 'utf8');
+    assert.match(saved, /^[a-f0-9-]{36}$/);
+    assert.ok(hosts.every(h => h.stdout.trim() === saved));
+    assert.deepEqual(readdirSync(dir), ['page-token.txt']);
+    assert.equal(existsSync(join(DATA_DIR, 'page-token.txt')), false);
+    const request = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({ service: 'magpie-relay' });
+    const { startCodexRelayPage } = await import('./service.mjs');
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+    const { server } = startCodexRelayPage({ dataDir: dir });
+    await new Promise(resolve => server.once('listening', resolve));
+    const base = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const html = await (await request(base)).text();
+      const read = html.match(/name="relay-read" content="([^"]+)"/)[1];
+      assert.notEqual(read, saved);
+      for (const view of [read, saved, 'wrong']) {
+        const res = await request(base + '/stats?view=' + view, { headers: { origin: 'null' } });
+        assert.equal(res.status, view === 'wrong' ? 403 : 200);
+      }
+      for (const token of [read, '0'.repeat(36), saved]) {
+        const res = await request(base + '/test/auto?enabled=0', { method: 'POST', body: token,
+          headers: { origin: 'null', 'content-type': 'text/plain' } });
+        assert.equal(res.status, token === saved ? 200 : 403);
+      }
+    } finally { await new Promise(resolve => server.close(resolve)); }
+  });
+});
+
+test('P2-09: restored hours drop invalid buckets, preserve only nonnegative safe fields and remain writable', () => {
+  const hour = 500000;
+  const row = { calls: 6, ok: '4', failed: 1.1, cancelled: -3, incomplete: null, observed: Infinity,
+    mismatch: -Infinity, conflict: NaN, effort: Number.MAX_SAFE_INTEGER + 1, ms: -1, extra: 'bad' };
+  const pool = new Pool({ now: () => hour * 3600000, restored: { __hours: {
+    [hour]: row, [hour - 1]: [], [hour - 2]: null, [hour - 3]: 'bad', [hour + 1]: row,
+    [hour - 168]: row, '0500000': row, '5e5': row, [hour - 167]: { calls: 2, ok: 2, ms: 10 }
+  } } });
+  const hours = pool.report().hours;
+  assert.deepEqual(Object.entries(hours).map(([hour]) => hour), [String(hour - 167), String(hour)]);
+  assert.deepEqual(hours[hour], { calls: 6, ok: 0, failed: 0, cancelled: 0, incomplete: 0,
+    observed: 0, mismatch: 0, conflict: 0, effort: 0, ms: 0 });
+  assert.equal(hours[hour - 167].ms, 10);
+  pool.track('abcdef123456', { model: astraModel }, { status: 200 }, 22);
+  assert.equal(pool.persist().__hours[hour].ms, 22);
+  assert.equal(pool.persist().__hours[hour].calls, 7);
+});
+
+test('P2-09: hourly and weekly chart markup clamps hostile counters and never embeds their attributes', async () => {
+  await withDashboard('', async ({ stats, get, tick }) => {
+    stats.now = 500000 * 3600000;
+    const hostile = '1" onmouseover="alert(1)';
+    stats.hours = { 500000: { hour: hostile, calls: 4, ok: 200, failed: hostile, incomplete: -3, cancelled: 1e60 },
+      499999: { calls: hostile, observed: hostile, ms: hostile } };
+    await tick();
+    for (const period of ['24', '168']) {
+      get('period').value = period;
+      get('period').onchange();
+      const html = get('chart').innerHTML;
+      assert.doesNotMatch(html, /onmouseover|NaN|Infinity|undefined|alert/);
+      assert.match(html, /aria-label="[^"]+4 次/);
+      assert.match(html, /title="[^"]+4 次/);
+      const heights = [...html.matchAll(/style="height:([^%]+)%"/g)];
+      assert.ok(heights.length >= (period === '24' ? 24 : 7));
+      for (const [, value] of heights) assert.ok(Number(value) >= 0 && Number(value) <= 100);
+    }
+  });
+});
+
+test('P2-04: concurrent chunked management bodies share a bounded budget, then release it after errors', async () => {
+  await withFingerprintRelay(async ({ restart }) => {
+    const { server } = await restart();
+    const open = [], done = [];
+    try {
+      for (let i = 0; i < 16; i++) {
+        const received = once(server, 'request');
+        const req = http.request({ host: '127.0.0.1', port: server.address().port, method: 'POST',
+          path: '/test/auto', headers: { 'x-confirm-test': '1', 'content-type': 'application/json' } });
+        open.push(req);
+        done.push(once(req, 'response').then(([res]) => { res.resume(); return res.statusCode; }));
+        req.write('{');
+        await received;
+      }
+      const overflow = await relayPost(server, '/test/auto', '{"enabled":false}');
+      assert.equal(overflow.status, 503);
+      assert.equal((await overflow.json()).error.code, 'relay_full');
+      for (const req of open) req.end();
+      assert.ok((await Promise.all(done)).every(status => status === 400));
+      assert.equal((await relayPost(server, '/test/auto', '{"enabled":false}')).status, 200);
+    } finally {
+      for (const req of open) req.destroy();
+      await Promise.allSettled(done);
+    }
+  });
+});
+
+test('P2-06: missing, wrong-shaped and unreadable state are distinguished on restart', async () => {
+  await withFingerprintRelay(async ({ dir, state, restart, stats }) => {
+    const files = ['auto-test.json','tests.json','cooldown.json'].map(name => join(dir, name));
+    state.options = { autoTestEnabled: undefined, cooldownFile: files[2], pool: undefined };
+    await restart();
+    const missing = await stats();
+    assert.equal(missing.autoTest.loadError, '');
+    assert.equal(missing.testsLoadError, '');
+    assert.equal(missing.cooldownLoadError, '');
+    for (const [i, sample] of [{enabled:'true'}, {tests:[null]}, []].entries()) writeFixture(files[i], sample);
+    for (const kind of ['invalid', 'unreadable']) {
+      if (kind === 'unreadable') for (const file of files) {
+        renameSync(file, file + '.bad');
+        mkdirSync(file);
+      }
+      await restart();
+      const info = await stats();
+      assert.equal(info.autoTest.enabled, false);
+      assert.ok(info.autoTest.loadError && info.testsLoadError && info.cooldownLoadError);
+    }
+  });
+});
+
+test('P2-01: a cooling account cannot give a new or re-added account a backlog of turns', () => {
+  const pool = new Pool();
+  const accounts = ['cool', 'live', 'join'].map(user => makeAccount({ user, pin: 'codex/' + user }));
+  const cards = accounts.map(({ user }) => makeCard({ user, readAt: Date.now(), short: 0 }));
+  const ids = accounts.map(a => idOf(a.pin));
+  const take = () => {
+    const lease = pool.pick({ model: astraModel });
+    pool.release(lease, { status: 200 });
+    return lease.id;
+  };
+  pool.replace(accounts.slice(0, 2), cards);
+  assert.equal(take(), ids[0]);
+  pool.pause(ids[0], 60000);
+  for (let round = 0; round < 2; round++) {
+    pool.replace(accounts.slice(0, 2), cards);
+    for (let i = 0; i < 50; i++) assert.equal(take(), ids[1]);
+    pool.replace(accounts, cards);
+    assert.equal(pool.metrics.get(ids[2]).finish, pool.metrics.get(ids[1]).finish);
+    assert.equal(new Set([take(), take()]).size, 2);
+  }
+});
+
+test('P2-05: a unique legacy prefix still resolves to its full fingerprint and rest targets', async () => {
+  await withFingerprintRelay(async ({ restart, id }) => {
+    const { server } = await restart();
+    const response = await relayPost(server, '/test/luna', JSON.stringify({ id: id.slice(0, 6) }));
+    assert.equal(response.status, 202);
+    assert.equal((await response.json()).test.id, id);
+  });
+  await withRestRelay(async ({ post, id }) => {
+    const short = id.slice(0, 6);
+    assert.equal((await (await post('mark', {id: short})).json()).id, id);
+    assert.equal((await (await post('release', {id: short, force: true, retest: false})).json()).id, id);
+  });
+});
+
+test('P3-01: fallback is armed before a stuck Bridge, and retry uses the bounded redirect target', async () => {
+  const script = new Script(readFileSync(new URL('../page/boot.js', import.meta.url), 'utf8'));
+  const stuck = new Promise(() => {});
+  const fallback = 'http://127.0.0.1:43726/';
+  const custom = 'http://127.0.0.1:45123/';
+  for (const [ready, options, service, expected] of [
+    [stuck, stuck, '', fallback],
+    [Promise.resolve(), stuck, '', fallback],
+    [stuck, { pagePort: 45123 }, '', custom],
+    [Promise.resolve(), { pagePort: 65536 }, '', fallback],
+    [Promise.resolve(), { pagePort: 45123 }, 'http://localhost:45678/', 'http://localhost:45678/']
+  ]) {
+    const timers = new Map(), targets = [], paragraph = {};
+    let button, now = 0;
+    const run = script.runInNewContext({
+      magpie: { ready, service, options: { get: () => options } },
+      location: { replace: url => targets.push(url) },
+      document: { body: { appendChild: node => { button = node; } },
+        querySelector: tag => tag === 'p' ? paragraph : button,
+        createElement: () => ({ style: {} }) },
+      setTimeout(fn, ms) { timers.set(fn, now + ms); return fn; },
+      clearTimeout(fn) { timers.delete(fn); }
+    });
+    assert.equal([...timers.values()][0], 4000);
+    await nextTurn();
+    for (let i = 0; timers.size && i < 4; i++) {
+      const [fire, at] = [...timers].sort((a, b) => a[1] - b[1])[0];
+      now = at;
+      timers.delete(fire);
+      if (at === 4000) assert.deepEqual(targets, [expected]);
+      fire();
+      await nextTurn();
+    }
+    assert.equal(now, 4000);
+    assert.ok(paragraph.textContent.includes(expected));
+    assert.equal(button.textContent, '重试连接');
+    button.onclick();
+    assert.deepEqual(targets, [expected, expected]);
+    await run;
+  }
+});
+
+function trafficPool({ now, save, pool = new Pool({ now, save }) }) {
+  const accounts = ['one', 'two'].map(name => makeAccount({ pin: 'codex/' + name, user: name + '@example.org' }));
+  const ids = accounts.map(a => idOf(a.pin));
+  pool.replace(accounts, accounts.map(a => makeCard({ user: a.user, readAt: now() })));
+  function send(index, result = { status: 200 }) {
+    const lease = pool.pick({ model: astraModel, exclude: ids[1 - index] });
+    pool.release(lease, result);
+  }
+  return { pool, ids, send };
+}
+
+test('P3-02: only complete successes light a lane for 15s even after 20 other events', async () => {
+  let time = 100000;
+  const { pool, ids, send } = trafficPool({ now: () => time });
+  const account = () => pool.report().accounts.find(a => a.fullId === ids[0]);
+  assert.equal(account().lastSuccessfulAt, 0);
+  send(0, { status: 204 });
+  const completed = time;
+  for (const flag of ['failed', 'incomplete', 'observationError']) {
+    time++;
+    send(0, { status: 200, [flag]: true });
+    assert.equal(account().lastSuccessfulAt, completed);
+  }
+  for (let i = 0; i < 25; i++) send(1);
+  assert.equal(pool.report().history.length, 20);
+  assert.ok(pool.report().history.every(e => e.fullId === ids[1]));
+  await withDashboard('', async ({ stats, get, tick }) => {
+    const glowing = () => get('fiber-stage').innerHTML.includes('class="fiber-lane afterglow" data-id="' + ids[0] + '"');
+    time = completed + 14999;
+    Object.assign(stats, pool.report());
+    await tick();
+    assert.equal(glowing(), true);
+    time++;
+    Object.assign(stats, pool.report());
+    await tick();
+    assert.equal(glowing(), false);
+    send(0, { status: 200, failed: true });
+    Object.assign(stats, pool.report());
+    await tick();
+    assert.equal(glowing(), false);
+    send(0);
+    Object.assign(stats, pool.report());
+    stats.rest = [{ id: ids[0], remainingMs: 10000 }];
+    await tick();
+    assert.ok(!get('fiber-stage').innerHTML.includes(ids[0]));
+  });
+});
+
+test('P3-03: SVG scoring consumes attributes in order, with XML whitespace and no leftovers', async () => {
+  const { tasks } = await import('../relay/suite.mjs');
+  const check = tasks.find(t => t.id === 'svg').check;
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 120">\n' +
+    '<circle stroke="black" r="18" cy="80" cx="150" fill="none"/>' +
+    '<line x1="10" y1="98" stroke="black" x2="190" y2="98" />' +
+    '<circle cy="80" fill="none" r="18" cx="50" stroke="black"/></svg>';
+  for (const gap of [' ', '\t', '\n', '\r', '\r\n  ']) {
+    assert.equal(check(svg.replaceAll(/" (?=[a-zA-Z])/g, '"' + gap)), true);
+  }
+  for (const gap of ['', '\f', '\v', '\u00a0', ' ? ', ' r="18" ', ' extra="1" ']) {
+    assert.equal(check(svg.replace('" r=', '"' + gap + 'r=')), false, JSON.stringify(gap));
+  }
+  for (const bad of [svg.replace('" y2=', '"y2='), svg.replace('" viewBox', '"viewBox'),
+    svg.replace('x2="190"', 'x2="189"'), svg.replace('cx="150"', 'cx="50"'),
+    svg.replace('><line', '>text<line'), svg.replace('</svg>', '<path/></svg>'), svg + 'junk']) {
+    assert.equal(check(bad), false, bad);
+  }
+});
+
+test('A2: job summaries reuse unchanged files, invalidate on either metadata field and evict deletions', async t => {
+  const { utimesSync } = await import('node:fs');
+  const dir = makeTempDir(), jobs = join(dir, 'jobs'), file = join(dir, 'rest.json');
+  try {
+    mkdirSync(jobs);
+    const registry = new RestRegistry({ file, jobs });
+    const user = 'cache@example.org';
+    const write = (name, day, id, stamp) => {
+      const path = join(jobs, name);
+      writeFixture(path, { id, createdAt: '2026-09-0' + day + 'T00:00:00Z', results: [
+        { state: 'completed', target: { model: astraModel, account: user },
+          analysis: { prediction: 'gpt-5.6-luna', used_outputs: 3 } }
+      ] });
+      utimesSync(path, stamp, stamp);
+    };
+    write('a.json', 1, 'a', 100000);
+    write('b.json', 2, 'b', 100000);
+    const parse = t.mock.method(JSON, 'parse');
+    const latest = () => registry.scanJobs().latest.get(user)?.job;
+    assert.equal(latest(), 'b');
+    assert.equal(latest(), 'b');
+    assert.equal(parse.mock.callCount(), 2);
+    write('a.json', 3, 'c', 100005); // same size
+    assert.equal(latest(), 'c');
+    write('a.json', 3, 'longer', 100005); // same mtime
+    assert.equal(latest(), 'longer');
+    assert.equal(parse.mock.callCount(), 4);
+    rmSync(join(jobs, 'a.json'));
+    assert.equal(latest(), 'b');
+    write('a.json', 3, 'return', 100005); // same metadata as the removed file
+    assert.equal(latest(), 'return');
+    assert.equal(parse.mock.callCount(), 5);
+    parse.mock.restore();
+    registry.cleared.set(user, { at: '2026-01-01T00:00:00Z' });
+    const now = Date.UTC(2026, 11, 21);
+    const bad = join(jobs, 'a.json');
+    rmSync(bad);
+    mkdirSync(bad);
+    assert.ok(Number.isNaN(registry.scanJobs().earliestCreatedAt));
+    assert.equal(latest(), 'b');
+    registry.enforce([], now);
+    assert.equal(registry.cleared.size, 1);
+    rmSync(bad, { recursive: true });
+    writeFixture(bad, { state: 'queued' });
+    for (let i = 0; i < 2; i++) {
+      registry.enforce([], now);
+      assert.equal(registry.cleared.size, 1);
+    }
+    rmSync(bad);
+    registry.enforce([], now);
+    assert.equal(registry.cleared.size, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('A3: normal traffic batches on a bounded timer, critical changes flush the latest snapshot once', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const writes = [], now = () => 3600000;
+  const { pool, ids, send } = trafficPool({ now, save: state => writes.push(structuredClone(state)) });
+  for (let i = 0; i < 30; i++) send(0);
+  assert.equal(writes.length, 0);
+  t.mock.timers.tick(900);
+  send(1);
+  t.mock.timers.tick(1100);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].__hours[1].ok, 31);
+  send(0);
+  send(1, { status: 429 });
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1][ids[1]], now() + 30000);
+  assert.equal(writes[1].__hours[1].ok, 32);
+  send(0, { status: 529 });
+  assert.equal(writes[2][ids[0]], now() + 60000);
+  t.mock.timers.tick(5000);
+  pool.flush();
+  assert.equal(writes.length, 3);
+  const other = trafficPool({ now, save: state => writes.push(structuredClone(state)) });
+  const mismatch = { status: 200, quality: { bodyModel: 'other-model' } };
+  for (let i = 0; i < 3; i++) other.send(0, mismatch);
+  const key = ids[0] + ':gpt-6.3-astra';
+  assert.equal(writes.at(-1).__evidenceV2[key].until, now() + 3600000);
+  other.send(1, { status: 503, retryMs: 7777 });
+  assert.equal(writes.at(-1).all, now() + 7777);
+});
+
+test('A3: flush and server close synchronously persist pending hours, damaged cooldown stays untouched', async () => {
+  const dir = makeTempDir(), cooldownFile = join(dir, 'cooldown.json');
+  try {
+    const now = () => Date.now();
+    const launch = () => createRelay({ rest: new RestRegistry({ file: join(dir, 'rest.json'), jobs: join(dir, 'jobs') }),
+      cooldownFile, port: 0, autoTestEnabled: false, syncRestProxies: async () => ({}) });
+    const { pool, server } = launch();
+    const { send } = trafficPool({ pool, now });
+    const saved = () => Object.values(JSON.parse(readFileSync(cooldownFile, 'utf8')).__hours).reduce((n, h) => n + h.ok, 0);
+    send(0);
+    assert.equal(existsSync(cooldownFile), false);
+    pool.flush();
+    assert.equal(saved(), 1);
+    send(1);
+    assert.equal(saved(), 1);
+    const closed = once(server, 'close');
+    server.close();
+    await closed;
+    assert.equal(saved(), 2);
+    writeFileSync(cooldownFile, '{bad');
+    const broken = launch();
+    trafficPool({ pool: broken.pool, now }).send(0);
+    broken.pool.flush();
+    const stopped = once(broken.server, 'close');
+    broken.server.close();
+    await stopped;
+    assert.equal(readFileSync(cooldownFile, 'utf8'), '{bad');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('A5: account cards use full IDs, update only changed content and release filtered nodes', async () => {
+  await withDashboard('', async ({ stats, get, tick }) => {
+    const ids = ['eeaa55000001', 'eeaa55000002'];
+    stats.accounts = ids.map(fullId => ({ id: 'eeaa55', fullId, state: 'ready', short: 5, week: 10, readAt: 10000 }));
+    get('filter').value = 'all';
+    const container = get('pool');
+    const cards = ids.map(id => {
+      const fields = { details: { open: true }, summary: {}, '.read': {}, '.detail': {} };
+      return {
+        dataset: { id }, writes: 0, fields,
+        querySelector: selector => fields[selector],
+        set innerHTML(value) { this.writes++; this.html = value; },
+        remove() { container.children.splice(container.children.indexOf(this), 1); }
+      };
+    });
+    container.children.push(...cards);
+    await tick();
+    const handlers = cards.map(c => c.ondragstart);
+    assert.deepEqual(cards.map(c => c.writes), [1, 1]);
+    let scans = 0;
+    container.children = new Proxy(container.children, {
+      get(target, key) { if (key === Symbol.iterator) scans++; return target[key]; }
+    });
+    const previousRead = cards[0].fields['.read'].textContent;
+    stats.accounts[0].readAt += 5000;
+    stats.accounts[1].effortMismatches = 2;
+    await tick();
+    assert.equal(scans, 0);
+    assert.deepEqual(cards.map(c => c.writes), [1, 2]);
+    assert.equal(cards[0].ondragstart, handlers[0]);
+    assert.notEqual(cards[0].fields['.read'].textContent, previousRead);
+    assert.match(cards[1].fields['.detail'].textContent, /档位不同 2/);
+    assert.match(cards[1].html, /<details open>/);
+    stats.accounts[1].state = 'off';
+    get('filter').value = 'enabled';
+    await tick();
+    assert.equal(container.children.length, 1);
+    assert.equal(container.children[0], cards[0]);
+  });
+});
+
+async function pollingPage(reply, storage = new Map()) {
+  const page = readFileSync(new URL('../dashboard.html', import.meta.url), 'utf8');
+  const script = new Script(page.match(/<script>([\s\S]*?)<\/script>/)[1]);
+  const elements = new Map(), events = {};
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, { dataset: {}, children: [], addEventListener() {}, querySelectorAll: () => [] });
+    return elements.get(id);
+  };
+  const state = { get, reply, polls: 0, reloads: 0, paused: false, animations: 0 };
+  const svg = { pauseAnimations() { state.paused = true; }, unpauseAnimations() { state.paused = false; } };
+  get('fiber-stage').querySelector = () => svg;
+  const reportsTab = { dataset: { tab: 'reports' }, setAttribute() {} };
+  state.reportsTab = reportsTab;
+  get('runSelect').replaceChildren = () => {};
+  const document = { hidden: false, getElementById: get,
+    querySelector: () => ({ content: 'mock' }), querySelectorAll: s => s === '[data-tab]' ? [reportsTab] : [],
+    addEventListener(name, callback) { events[name] = callback; } };
+  const sessionStorage = { getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
+  await script.runInNewContext({
+    location: { href: 'http://127.0.0.1:43726/', reload() { state.reloads++; } },
+    URL, AbortSignal, document, sessionStorage, Option: class {},
+    window: { sessionStorage, matchMedia: () => ({ matches: false }), anime: { animate() { state.animations++; } } },
+    clearTimeout() {}, setTimeout(fn, ms) { state.tick = fn; state.delay = ms; return fn; },
+    fetch(...args) { state.polls++; return state.reply(...args); }
+  });
+  state.visible = async visible => {
+    document.hidden = !visible;
+    await events.visibilitychange();
+    await nextTurn();
+  };
+  return state;
+}
+
+test('A6: hidden polling skips motion and SVG updates, foreground immediately reads a fresh snapshot', async () => {
+  const stats = { service: 'magpie-relay', healthy: true, now: 100000, accounts: [{ id: 'sample', state: 'ready' }] };
+  const page = await pollingPage(() => Response.json(stats));
+  const stage = page.get('fiber-stage'), old = stage.innerHTML;
+  const before = page.animations;
+  await page.visible(false);
+  assert.equal(page.paused, true);
+  stats.accounts[0].active = 1;
+  stats.history = [{ id: 'sample', time: stats.now, status: 200 }];
+  await page.tick();
+  assert.equal(stage.innerHTML, old);
+  assert.equal(page.animations, before);
+  assert.ok(page.delay >= 12000);
+  const polls = page.polls;
+  await page.visible(true);
+  assert.equal(page.paused, false);
+  assert.equal(page.polls, polls + 1);
+  assert.equal(page.delay, 2500);
+  assert.match(stage.innerHTML, /fiber-lane fast/);
+});
+
+test('A6: connection backoff is exponential and capped, one valid response restores 2.5s polling', async () => {
+  const page = await pollingPage(() => { throw new Error('connection lost'); });
+  assert.equal(page.delay, 5000);
+  page.reply = () => Response.json({}, { status: 503 });
+  for (const delay of [10000, 20000, 30000, 30000]) {
+    await page.tick();
+    assert.equal(page.delay, delay);
+  }
+  page.reply = () => Response.json({ service: 'magpie-relay', healthy: true, accounts: [] });
+  await page.tick();
+  assert.equal(page.delay, 2500);
+  page.reply = () => Response.json({ service: 'wrong' });
+  await page.tick();
+  assert.equal(page.delay, 5000);
+});
+
+test('A6: refresh_page cannot loop across new documents or when session storage is blocked', async () => {
+  const storage = new Map();
+  const denied = () => Response.json({ error: 'refresh_page' }, { status: 403 });
+  for (const expected of [1, 1, 0, 0]) {
+    const page = await pollingPage(denied, storage);
+    assert.equal(page.reloads, expected);
+    if (!expected) assert.match(page.get('note').textContent, /手动刷新/);
+  }
+  await pollingPage(() => Response.json({ service: 'magpie-relay', healthy: true, accounts: [] }), storage);
+  assert.equal((await pollingPage(denied, storage)).reloads, 1);
+  const blocked = { get() { throw new Error('sandbox'); } };
+  assert.equal((await pollingPage(denied, blocked)).reloads, 0);
+});
+
+test('A5: first empty snapshot replaces the loading message without repeated writes', async () => {
+  await withDashboard('', async ({ get, tick }) => {
+    const pool = get('pool');
+    pool.firstElementChild = { textContent: '正在加载…' };
+    let writes = 0;
+    Object.defineProperty(pool, 'innerHTML', { set(html) {
+      writes++;
+      pool.firstElementChild = { textContent: html.replace(/<[^>]+>/g, '') };
+    } });
+    await tick();
+    assert.equal(pool.firstElementChild.textContent, '当前筛选下没有账号');
+    await tick();
+    assert.equal(writes, 1);
+  });
+});
+
+test('A3: real HTTP relay restart recovers pending successes and immediate cooldowns', async () => {
+  await withFingerprintRelay(async ({ state, id, dir, restart, respond }) => {
+    const cooldownFile = join(dir, 'cooldown.json');
+    state.options = { autoTestEnabled: false, pool: undefined, cooldownFile };
+    state.forward = res => res.end('{"id":"resp_batch3"}');
+    await restart();
+    assert.equal((await respond(false)).status, 200);
+    assert.equal(existsSync(cooldownFile), false);
+    const { pool } = await restart();
+    const hour = Math.floor(state.now / 3600000);
+    assert.equal(pool.report().hours[hour].ok, 1);
+    state.forward = res => res.writeHead(529).end('{}');
+    assert.equal((await respond(false)).status, 529);
+    const disk = JSON.parse(readFileSync(cooldownFile, 'utf8'));
+    assert.equal(disk[id], state.now + 60000);
+    assert.equal(disk.__hours[hour].failed, 1);
+    assert.equal((await restart()).pool.delay(id), 60000);
+  });
+});
+
+const evalJob = { model: astraModel, reasoning: { effort: 'high' } };
+const answerSse = Buffer.from('data: {"type":"response.output_text.delta","delta":"你好"}\n\ndata: {"type":"response.completed"}\n\n');
+
+test('Review 01: a failed verdict is retried after restart and follows the user through a PIN change', async () => {
+  await withFingerprintRelay(async ({ state, account, dir, manual, restart, stats }) => {
+    state.options = { autoTestEnabled: false };
+    const first = await restart();
+    const blocked = join(dir, 'rest.json.' + process.pid + '.tmp');
+    mkdirSync(blocked);
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-5.6-luna', used_outputs: 3 } }] };
+    assert.equal((await manual()).status, 202);
+    await first.pollLunaTests();
+    assert.equal((await stats()).tests[0].error, 'rest_persist_failed');
+    state.accounts = [{ ...account, pin: 'codex/returned' }];
+    const relay = await restart();
+    assert.equal((await stats()).accounts[0].state, 'off');
+    assert.throws(() => relay.pool.pick({ model: astraModel }), { status: 503 });
+    renameSync(blocked, blocked + '.old');
+    await relay.sync();
+    const id = idOf(state.accounts[0].pin);
+    assert.equal(relay.rest.get(id).job, 'job-1');
+    assert.equal((await stats()).restPersistError, '');
+    assert.equal(state.posts, 1);
+  });
+});
+
+for (const attempts of [1, 3]) {
+  test('Review 01: Luna isolation survives failed persistence after ' + attempts + ' attempt(s)', async () => {
+    await withFingerprintRelay(async ({ state, id, file, account, manual, restart, stats }) => {
+      state.options = { autoTestEnabled: false };
+      const relay = await restart();
+      const { rest, pool, server } = relay;
+      const original = rest.file;
+      state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+        analysis: { prediction: 'gpt-5.6-luna', used_outputs: attempts === 1 ? 3 : 2 } }] };
+      for (let i = 1; i < attempts; i++) {
+        assert.equal((await manual()).status, 202);
+        await relay.pollLunaTests();
+      }
+      assert.equal((await manual()).status, 202);
+      writeFileSync(original, '{"records":[]}');
+      rest.file = join(original, 'bad');
+      const queued = pool.acquire({ model: astraModel }, AbortSignal.timeout(1500)).catch(e => e);
+      assert.equal(pool.waiting.length, 1);
+      await relay.pollLunaTests();
+      assert.equal((await queued).status, 503);
+      assert.equal(rest.get(id), null);
+      assert.equal((await stats()).tests[0].error, 'rest_persist_failed');
+      await relay.sync();
+      assert.ok((await stats()).restPersistError);
+      assert.throws(() => pool.pick({ model: astraModel }), { status: 503 });
+      assert.equal((await manual()).status, 409);
+      assert.equal(state.posts, attempts);
+      if (attempts === 3) assert.equal(JSON.parse(readFileSync(file)).rounds[id].runs.length, 2);
+      rest.file = original;
+      await relay.sync();
+      assert.equal(rest.get(id).job, 'job-' + attempts);
+      if (attempts === 3) assert.equal(JSON.parse(readFileSync(file)).rounds[id], undefined);
+      assert.equal((await stats()).restPersistError, '');
+      assert.equal((await relayPost(server, '/rest/release', JSON.stringify({ id, force: true, retest: false }))).status, 200);
+      assert.equal(pool.state(pool.entries.get(id)), 'ready');
+    });
+  });
+}
+
+test('Review 02: invalid UTF-8 in a username preserves the original blackhole through a PIN change', async () => {
+  await withFingerprintRelay(async ({ dir, state, id, account, restart, stats }) => {
+    const file = join(dir, 'rest.json');
+    const proxy = join(dir, 'providers.json');
+    const data = Buffer.from(JSON.stringify({ records: [{ id, user: account.user, restSince: new Date(state.now) }] }));
+    data[data.indexOf(account.user)] = 0xff;
+    assert.ok(JSON.parse(data.toString()).records[0].user.includes('\ufffd'));
+    writeFileSync(file, data);
+    const providers = [{ id: 'codex', accountProxies: { [account.user.toLowerCase()]: REST_BLACKHOLE_PROXY } }];
+    writeFixture(proxy, providers);
+    state.accounts = [{ ...account, pin: 'codex/changed' }];
+    state.options = { syncRestProxies: syncMagpieRestProxies, configDir: dir };
+    const relay = await restart();
+    await relay.sync();
+    const info = await stats();
+    assert.equal(info.restLoadState, 'corrupt');
+    assert.equal(info.accounts[0].state, 'off');
+    assert.throws(() => relay.pool.pick({ model: astraModel }), { status: 503 });
+    assert.deepEqual(readFileSync(file), data);
+    assert.deepEqual(JSON.parse(readFileSync(proxy)), providers);
+  });
+});
+
+test('Review 03: explicit 429/529 outrank generic SSE errors and drive cooldown and quota disable', async () => {
+  for (const [httpStatus, status_code, expected] of [[200,429,429],[200,529,529],[429,529,429],[529,429,529]]) {
+    const disabled = [];
+    const now = Date.now();
+    const pool = new Pool({ now: () => now, disableAccount: async a => disabled.push(a.id) });
+    const a = makeAccount({ pin: 'codex/status', user: 'status@example.org' });
+    pool.replace([a], [makeCard({ user: a.user, readAt: now })]);
+    const lease = pool.pick({ model: astraModel });
+    const monitor = new Monitor(httpStatus, {}, true);
+    const event = { type: 'error', status_code, error: { code: 'invalid_request_error',
+      message: 'out of its allowance', retry_after: 120 } };
+    monitor.write(Buffer.from('data: ' + JSON.stringify(event) + '\n\n'));
+    const result = monitor.finish();
+    assert.equal(result.status, expected);
+    pool.release(lease, result);
+    await nextTurn();
+    assert.equal(pool.delay(lease.id), 120000);
+    assert.deepEqual(disabled, expected === 429 ? [lease.id] : []);
+  }
+});
+
+test('Review 04: audio enum boundaries prevent isolation for bad payloads and mismatched quotes', async () => {
+  for (const text of ["'input_audio_url'", '"input_audio_bad"', 'input_audio_bad', "'input_audio", "'input_audio\"", '"input_audio".data', 'input_audio.url']) {
+    assert.equal(isAudioUnsupportedError('invalid_request_error', 'Invalid value: ' + text), false, text);
+  }
+  await withFingerprintRelay(async ({ state, stats, restart, respond }) => {
+    await restart();
+    const cases = [
+      ["Invalid value: 'input_audio_url'.", 0],
+      ['Invalid value: "input_audio".data', 0],
+      ['Invalid value: input_audio.url', 0],
+      ["Invalid value: 'foo' for audio track", 0],
+      ["Invalid value: 'input_audio'", 1]
+    ];
+    for (const [message, expectedRejects] of cases) {
+      state.forward = res => res.writeHead(400).end(JSON.stringify({ error: { code: 'invalid_request_error', message } }));
+      assert.equal((await respond(true)).status, 400);
+      const info = await stats();
+      assert.equal(info.audioRejects, expectedRejects, message);
+      assert.equal(info.audioVerifyHolds.length, expectedRejects, message);
+      assert.equal(info.rest.length, 0, message);
+    }
+  });
+});
+
+test('Review 05: an unconfirmed reservation survives a second write failure and expires without replay', async () => {
+  await withFingerprintRelay(async ({ dir, id, state, stats, restart, manual }) => {
+    state.options = { autoTestEnabled: false };
+    await restart();
+    // Block the atomic write after the pre-POST reservation has already landed.
+    const blocker = join(dir, 'tests.json.pending.' + process.pid + '.tmp');
+    state.beforeCreate = () => mkdirSync(blocker);
+    const response = await manual();
+    assert.equal(response.status, 202);
+    assert.match((await stats()).persistenceError, /tests_persist_failed/);
+    const relay = await restart();
+    assert.equal(relay.pool.pick({ model: astraModel }), undefined);
+    assert.equal((await manual()).status, 409);
+    renameSync(blocker, blocker + '.old');
+    await relay.pollLunaTests();
+    assert.equal((await stats()).tests[0].error, 'fingerprint_job_unconfirmed');
+    assert.equal(relay.pool.reservations.get(id)?.jobId, null);
+    state.now += 20 * 60000 + 1;
+    await relay.sync();
+    await relay.pollLunaTests();
+    assert.equal(relay.pool.state(relay.pool.entries.get(id)), 'ready');
+    assert.equal(state.posts, 1);
+  });
+});
+
+test('Review 05: a rejected creation with no job ID cannot resurrect the pre-POST reservation', async () => {
+  await withFingerprintRelay(async ({ state, manual, restart }) => {
+    state.missingId = true;
+    await restart();
+    const res = await manual();
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'fingerprint_job_failed');
+    const relay = await restart();
+    assert.equal(relay.pool.reservations.size, 0);
+    assert.equal(relay.getTests().length, 0);
+  });
+});
+
+test('Review 05: failed tests.json publication keeps the job reserved across restart and retries without a second POST', async () => {
+  await withFingerprintRelay(async ({ state, dir, account, id, restart, stats, manual }) => {
+    const file = join(dir, 'tests.json');
+    let relay = await restart();
+    state.beforeCreate = () => mkdirSync(file);
+    const created = await manual();
+    assert.equal(created.status, 202);
+    const receipt = await created.json();
+    assert.equal(receipt.test.jobId, 'job-1');
+    assert.match((await stats()).persistenceError, /tests_persist_failed/);
+    assert.match(receipt.persistenceError, /tests_persist_failed/);
+    assert.equal(relay.pool.pick({ model: astraModel }), undefined);
+    assert.equal((await manual()).status, 409);
+    relay = await restart();
+    assert.equal(relay.pool.reservations.get(id)?.jobId, 'job-1');
+    assert.equal(relay.pool.pick({ model: astraModel }), undefined);
+    renameSync(file, file + '.blocked');
+    await relay.pollLunaTests();
+    assert.equal((await stats()).persistenceError, '');
+    assert.equal(JSON.parse(readFileSync(file)).tests[0].jobId, 'job-1');
+    relay = await restart();
+    assert.equal(relay.pool.pick({ model: astraModel }), undefined);
+    state.job = { state: 'completed', results: [{ target: { account: account.user },
+      state: 'completed', analysis: { prediction: 'gpt-6.3-astra', used_outputs: 3 } }] };
+    await relay.pollLunaTests();
+    assert.equal(relay.pool.state(relay.pool.entries.get(id)), 'ready');
+    assert.equal(state.posts, 1);
+    assert.equal(JSON.parse(readFileSync(file)).tests[0].state, 'completed');
+  });
+});
+
+test('Review 06: locked CLI suite never issues a question during manual or automatic fingerprinting', async () => {
+  for (const mode of ['manual', 'auto', 'before-send']) {
+    await withFingerprintRelay(async ({ state, dir, manual, restart, stats }) => {
+      state.accounts.push(makeAccount({ pin: 'codex/idle', user: 'idle@example.org' }));
+      const relay = await restart();
+      if (mode === 'manual') assert.equal((await manual()).status, 202);
+      if (mode === 'auto') await relay.maybeRunAutoLunaTest();
+      const info = await stats();
+      assert.equal(info.autoTest.running, mode !== 'before-send');
+      assert.ok(info.accounts.some(a => a.state === 'ready'));
+      const realFetch = globalThis.fetch;
+      let sent = 0, checks = 0;
+      const lock = join(dir, 'reports', 'evaluation.lock');
+      globalThis.fetch = async url => {
+        if (url.endsWith('/stats')) {
+          checks++;
+          assert.ok(existsSync(lock));
+          return Response.json(checks === 1 ? info : { ...info, autoTest: { running: true } });
+        }
+        sent++;
+        return new Response('', { status: 503 });
+      };
+      try {
+        const result = await runSuite('relay', 'high', undefined, dir);
+        assert.equal(sent, 0);
+        assert.equal(result.stopped, 'test_running');
+        assert.equal(result.results.length, 0);
+        assert.equal(existsSync(lock), false);
+      } finally { globalThis.fetch = realFetch; }
+    });
+  }
+});
+
+test('Review 07: retry hints across all envelope levels suppress 529 replay and use the longest valid delay', async () => {
+  const error = { code: 'server_is_overloaded', retry_after: 5, headers: { 'Retry-After': '10' } };
+  const response = { error, resets_in_seconds: 20, headers: { 'retry-after-ms': '30000' } };
+  const event = { response, retry_after: 40, headers: { 'Retry-After': '50' } };
+  const delay = () => {
+    const monitor = new Monitor(200, {}, true);
+    monitor.observe(event);
+    return monitor.result.retryMs;
+  };
+  assert.equal(delay(), 50000);
+  delete event.headers;
+  assert.equal(delay(), 40000);
+  event.retry_after = -1;
+  assert.equal(delay(), 30000);
+  delete response.headers;
+  assert.equal(delay(), 20000);
+  error.retry_after = 1e100;
+  assert.equal(delay(), 86400000);
+  await withFingerprintRelay(async ({ state, restart, respond }) => {
+    state.accounts.push(makeAccount({ pin: 'codex/spare', user: 'spare@example.org' }));
+    let calls = 0;
+    state.forward = res => {
+      calls++;
+      res.writeHead(529).end('{"retry_after":120,"error":{"code":"server_is_overloaded"}}');
+    };
+    const { pool } = await restart();
+    assert.equal((await respond(false)).status, 529);
+    assert.equal(calls, 1);
+    assert.equal(pool.delay(pool.history[0].fullId), 120000);
+  });
+});
+
+test('Review 08: all indexed choices must finish cleanly before learning success or affinity', () => {
+  const done = { index: 0, finish_reason: 'stop' }, open = { index: 1, finish_reason: null };
+  const check = (events, stream, ok) => {
+    const monitor = new Monitor(200, { 'openai-model': 'gpt-6.3-astra' }, stream);
+    for (const event of events) {
+      const data = JSON.stringify(event);
+      monitor.write(Buffer.from(stream ? 'data: ' + data + '\n\n' : data));
+    }
+    if (stream) monitor.write(Buffer.from('data: [DONE]\n\n'));
+    const result = monitor.finish();
+    const pool = new Pool();
+    const a = makeAccount({ pin: 'codex/multi', user: 'multi@example.org' });
+    pool.replace([a], [makeCard({ user: a.user, readAt: Date.now() })]);
+    const lease = pool.pick({ model: astraModel, session: 's' });
+    pool.release(lease, result);
+    const row = pool.report().accounts[0];
+    assert.equal(row.ok, Number(ok), JSON.stringify(events));
+    assert.equal(Boolean(row.lastSuccessfulAt), ok);
+    assert.equal(pool.lookup('s'), ok ? lease.id : undefined);
+    assert.equal(pool.quality.size, Number(ok));
+  };
+  for (const stream of [false, true]) {
+    for (const reason of ['length', 'content_filter', null]) {
+      check([{ choices: [done, { index: 1, finish_reason: reason }] }], stream, false);
+    }
+    check([{ type: 'response.completed', status: 'cancelled' }], stream, false);
+  }
+  check([{ status: 'cancelled', id: 'resp_x' }], false, false);
+  check([{ choices: [done, open] }, { choices: [done] }], true, false);
+  check([{ choices: [done, open] }, { choices: [{ index: 1, finish_reason: 'tool_calls' }] },
+    { choices: [], usage: {} }], true, true);
+});
+
+test('Review 09: strict UTF-8 observation preserves wire bytes and excludes corrupt answers from grading', async () => {
+  const start = answerSse.indexOf('你好');
+  const broken = Buffer.from(answerSse);
+  broken[start] = 0xff;
+  const tail = Buffer.concat([answerSse, Buffer.from([0xe4, 0xbd])]);
+  const headers = { 'content-type': 'text/event-stream' };
+  const split = new ReadableStream({ start(controller) {
+    controller.enqueue(answerSse.subarray(0, start + 1));
+    controller.enqueue(answerSse.subarray(start + 1));
+    controller.close();
+  } });
+  assert.equal((await evaluateResponse(new Response(split, { headers }), { check: s => s === '你好' }, evalJob)).pass, true);
+  await withFingerprintRelay(async ({ state, restart, respond }) => {
+    const { pool } = await restart();
+    for (const bytes of [broken, tail]) {
+      const monitor = new Monitor(200, headers, true);
+      monitor.write(bytes);
+      assert.equal(monitor.finish().observationError, true);
+      state.forward = res => res.writeHead(200, headers).end(bytes);
+      const wire = await respond(false);
+      assert.equal(wire.status, 200);
+      assert.deepEqual(Buffer.from(await wire.arrayBuffer()), bytes);
+      const result = await evaluateResponse(new Response(bytes, { headers }), {
+        check: () => assert.fail('corrupt response was graded')
+      }, evalJob);
+      assert.equal(result.pass, null);
+      assert.equal(result.reason, 'incomplete');
+      assert.equal(pool.report().accounts[0].ok, 0);
+    }
+  });
+});
+
+test('Review 10: a returning response owner cannot reset its clock below the live floor', () => {
+  let now = Date.now();
+  const pool = new Pool({ now: () => now });
+  const accounts = ['prior', 'live'].map(user => makeAccount({ user, pin: 'codex/' + user }));
+  pool.replace(accounts, accounts.map(a => makeCard({ user: a.user, readAt: now, short: 0 })));
+  const parent = pool.pick({ model: astraModel });
+  pool.release(parent, { status: 200, response: 'parent' });
+  pool.pause(parent.id, 1000);
+  for (let i = 0; i < 20; i++) pool.release(pool.pick({ model: astraModel }), { status: 200 });
+  now += 1001;
+  const continuation = pool.pick({ model: astraModel, previous: 'parent' });
+  assert.equal(continuation.id, parent.id);
+  pool.release(continuation, { status: 200 });
+  const next = pool.pick({ model: astraModel });
+  assert.notEqual(next.id, parent.id);
+  pool.release(next, { status: 200 });
+});
+
+test('Review 10: cooldown expiry rejoins the live clock with or without a refresh and retains affinity', () => {
+  for (const refresh of [false, true]) {
+    let now = Date.now();
+    const pool = new Pool({ now: () => now });
+    const accounts = ['cool', 'live', 'new'].map(user => makeAccount({ user, pin: 'codex/' + user }));
+    const cards = accounts.map(a => makeCard({ user: a.user, readAt: now, short: 0 }));
+    const ids = accounts.map(a => idOf(a.pin));
+    const take = session => {
+      const lease = pool.pick({ model: astraModel, session });
+      pool.release(lease, { status: 200 });
+      return lease.id;
+    };
+    pool.replace(accounts.slice(0, 2), cards);
+    assert.equal(take('owner'), ids[0]);
+    pool.pause(ids[0], 1000);
+    for (let i = 0; i < 30; i++) assert.equal(take(), ids[1]);
+    now += 1001;
+    if (refresh) pool.replace(accounts, cards);
+    const counts = new Map();
+    for (let i = 0; i < 60; i++) {
+      const id = take();
+      counts.set(id, (counts.get(id) || 0) + 1);
+    }
+    assert.deepEqual(ids.map(id => counts.get(id) || 0), refresh ? [20,20,20] : [30,30,0]);
+    assert.equal(take('owner'), ids[0]);
+    assert.equal(take('owner'), ids[0]);
+  }
+});
+
+test('Review 11: sandbox can read refresh_page and offers manual refresh without storage', async () => {
+  isolatedHost(async () => {
+    const { default: http } = await import('node:http');
+    const { default: assert } = await import('node:assert/strict');
+    const { once } = await import('node:events');
+    const { startCodexRelayPage } = await import('./service.mjs');
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+    const { server } = startCodexRelayPage();
+    await once(server, 'listening');
+    const base = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const denied = await fetch(base + '/stats?view=stale', { headers: { origin: 'null' } });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.headers.get('access-control-allow-origin'), 'null');
+      assert.deepEqual(await denied.json(), { error: 'refresh_page' });
+      const cross = await fetch(base + '/stats?view=stale', { headers: { origin: 'https://example.org' } });
+      assert.equal(cross.status, 403);
+      assert.equal(cross.headers.has('access-control-allow-origin'), false);
+      const write = await fetch(base + '/test/auto?enabled=0', { method: 'POST',
+        headers: { origin: 'null', 'content-type': 'text/plain' }, body: '0'.repeat(36) });
+      assert.equal(write.status, 403);
+      assert.deepEqual(await write.json(), { error: 'confirmation_required' });
+    } finally { await new Promise(resolve => server.close(resolve)); }
+  });
+  const page = await pollingPage(() => Response.json({ error: 'refresh_page' }, { status: 403 }),
+    { get() { throw Error('sandbox'); } });
+  assert.equal(page.reloads, 0);
+  assert.match(page.get('note').textContent, /手动刷新/);
+});
+
+test('Review 12: a foreground click submits the displayed action even while the first fresh poll is blocked', async () => {
+  for (const enabled of [true, false]) {
+    const info = { service: 'magpie-relay', healthy: true, accounts: [], autoTest: { enabled } };
+    const page = await pollingPage(() => Response.json(info));
+    const button = page.get('auto-test-toggle');
+    await page.visible(false);
+    info.autoTest.enabled = !enabled;
+    await page.tick();
+    assert.equal(button.textContent, enabled ? '关闭自动' : '开启自动');
+    const hold = Promise.withResolvers();
+    const posts = [];
+    let blocked = true;
+    page.reply = (url, init) => {
+      if (init.method === 'POST') {
+        posts.push(url.searchParams.get('enabled'));
+        return Response.json(info.autoTest);
+      }
+      return blocked ? hold.promise : Response.json(info);
+    };
+    const waking = page.visible(true);
+    await nextTurn();
+    const click = button.onclick();
+    blocked = false;
+    hold.resolve(Response.json(info));
+    await Promise.all([waking, click]);
+    assert.deepEqual(posts, [enabled ? '0' : '1']);
+  }
+});
+
+test('Review 13: undecided three-way tie shows the individual prediction separately, Luna tie is decisive', async () => {
+  await withDashboard('', async ({ stats, get, tick }) => {
+    const id = 'aabbcc000011';
+    stats.accounts = [{ id, state: 'ready', week: 2 }];
+    const row = { id, state: 'completed', usedOutputs: 2, prediction: 'model-c' };
+    stats.tests = [row];
+    for (const first of ['model-a', 'gpt-5.6-luna']) {
+      row.roundVerdict = decideRoundTopModel([first, 'model-b', 'model-c'].map(prediction => ({ prediction })));
+      await tick();
+      const html = get('luna-list').innerHTML;
+      assert.match(html, /本次首位 model-c/);
+      if (first === 'model-a') {
+        assert.match(html, /<strong>未判定<\/strong>/);
+        assert.doesNotMatch(html, /综合 3 次首位/);
+      } else {
+        assert.match(html, /<strong>gpt-5\.6-luna<\/strong>/);
+        assert.match(html, /综合 3 次首位/);
+      }
+    }
+  });
+});
+
+test('Review 14: a live lock in the default data directory cannot suppress fixture dispatch', () => {
+  isolatedHost(async () => {
+    const { default: assert } = await import('node:assert/strict');
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { DATA_DIR } = await import('./relay/config.mjs');
+    const { RestRegistry } = await import('./relay/rest.mjs');
+    const dir = join(DATA_DIR, 'fixture');
+    mkdirSync(join(DATA_DIR, 'reports'));
+    mkdirSync(dir);
+    writeFileSync(join(DATA_DIR, 'reports', 'evaluation.lock'), JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+    const user = 'fixture@example.org';
+    globalThis.fetch = async url => Response.json({ data: [url.includes('accounts?')
+      ? { provider: 'codex', kind: 'account', pin: 'codex/a', user, on: true, models: ['gpt-6.3-astra'] }
+      : { provider: 'codex', user, readAt: new Date().toISOString(), windows: [{ name: '7 days', used: 1 }] }] });
+    let calls = 0;
+    const relay = createRelay({ rest: new RestRegistry({ file: join(dir, 'rest.json'), jobs: dir }),
+      autoTestEnabled: true, startTestImpl: async () => { calls++; }, syncRestProxies: null });
+    await relay.sync();
+    await relay.maybeRunAutoLunaTest();
+    assert.equal(calls, 1);
+  }, "import { dirname, join } from 'node:path'; import { createRelay as createRelayImpl } from './relay/server.mjs'; " +
+    createRelay.toString() + '\n');
+});
+
+test('Review 15: three concurrent repairers use only the committed page token', async () => {
+  const { Worker } = await import('node:worker_threads');
+  const dir = makeTempDir();
+  const file = join(dir, 'page-token.txt');
+  writeFileSync(file, 'truncated');
+  // All hosts have read the same truncated file. Host 0 commits, host 1 stages
+  // a superseded candidate, and host 2 loses the election before host 1 rechecks.
+  async function host() {
+    const { workerData: { gates, role, dir, service }, parentPort } = await import('node:worker_threads');
+    const { default: fs } = await import('node:fs');
+    const { default: http } = await import('node:http');
+    const { syncBuiltinESMExports } = await import('node:module');
+    const signal = n => { Atomics.add(gates, n, 1); Atomics.notify(gates, n); };
+    function wait(n, count = 1) {
+      for (;;) {
+        const value = Atomics.load(gates, n);
+        if (value >= count) return;
+        if (Atomics.wait(gates, n, value, 5000) === 'timed-out') throw Error('barrier ' + n);
+      }
+    }
+    const link = fs.linkSync;
+    fs.linkSync = (src, dest) => {
+      if (!dest.endsWith('.repair')) return link(src, dest);
+      signal(0);
+      wait(0, 3);
+      if (role > 0) wait(role);
+      link(src, dest);
+      if (role === 1) { signal(2); wait(3); }
+    };
+    syncBuiltinESMExports();
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+    const { startCodexRelayPage } = await import(service);
+    const { server } = startCodexRelayPage({ dataDir: dir });
+    await new Promise(resolve => server.once('listening', resolve));
+    const html = await (await fetch('http://127.0.0.1:' + server.address().port)).text();
+    if (role === 0) signal(1);
+    if (role === 2) signal(3);
+    parentPort.postMessage(html.match(/name="relay-view" content="([^"]+)"/)[1]);
+    server.close();
+  }
+  const gates = new Int32Array(new SharedArrayBuffer(16));
+  const service = new URL('../service.mjs', import.meta.url).href;
+  const workers = [0,1,2].map(role => new Worker('(' + host.toString() + ')()', {
+    eval: true, workerData: { gates, role, dir, service }
+  }));
+  try {
+    const values = await Promise.all(workers.map(async worker => (await once(worker, 'message'))[0]));
+    const saved = readFileSync(file, 'utf8');
+    assert.match(saved, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(values, [saved, saved, saved]);
+  } finally {
+    await Promise.all(workers.map(worker => worker.terminate()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Review 16: colliding evaluation slots survive relay, grader, stored reports and dashboard aggregation', async () => {
+  await withFingerprintRelay(async ({ state, dir, restart }) => {
+    state.accounts = [735,2947].map(n => makeAccount({ pin: 'codex/collision-' + n, user: n + '@example.org' }));
+    const ids = state.accounts.map(a => idOf(a.pin));
+    assert.equal(ids[0].slice(0, 6), ids[1].slice(0, 6));
+    assert.notEqual(ids[0], ids[1]);
+    state.forward = res => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(answerSse);
+    const { server } = await restart();
+    const results = [];
+    for (const task of tasks.slice(0, 2)) {
+      const wire = await relayPost(server, '/v1/responses', JSON.stringify(evalJob), { 'x-relay-evaluation': version });
+      const result = await evaluateResponse(wire, { check: answer => answer === '你好' }, evalJob);
+      assert.equal(result.status, 200);
+      assert.equal(result.pass, true);
+      results.push({ ...result, id: task.id });
+    }
+    assert.deepEqual(results.map(row => row.slot), ids);
+    const folder = join(dir, 'reports');
+    mkdirSync(folder);
+    const data = { version, route: 'relay', started: state.now, finished: state.now + 1, results };
+    writeFixture(join(folder, '1700000000001-abcdef12.json'), data);
+    writeFixture(join(folder, '1700000000000-abcdef12.json'), { ...data,
+      results: [{ id: tasks[0].id, slot: ids[0].slice(0, 6) }, { id: tasks[1].id, slot: 'abcdef0' }] });
+    const report = reports(dir);
+    assert.deepEqual(report.runs[0].results.slice(0, 2).map(row => row.slot), ids);
+    assert.deepEqual(report.runs[1].results.slice(0, 2).map(row => row.slot), [ids[0].slice(0, 6), null]);
+    const page = await pollingPage(url => Response.json(url.pathname === '/evaluation' ? report :
+      { service: 'magpie-relay', healthy: true, accounts: [] }));
+    page.reportsTab.onclick();
+    await nextTurn();
+    assert.match(page.get('verdict').textContent, /混合样本 · 2 个匿名账号/);
+    for (const id of ids) assert.ok(page.get('tasks').innerHTML.includes(id));
+  });
+});
+
+test('Review 17: relay and grader recognize mixed-case SSE media types with parameters', async () => {
+  await withFingerprintRelay(async ({ state, restart, respond }) => {
+    const { pool } = await restart();
+    for (const type of ['text/event-stream', 'Text/Event-Stream; charset=utf-8']) {
+      state.forward = res => res.writeHead(200, { 'content-type': type }).end(answerSse);
+      const result = await evaluateResponse(await respond(false), { check: s => s === '你好' }, evalJob);
+      assert.equal(result.pass, true);
+    }
+    assert.equal(pool.report().accounts[0].ok, 2);
+  });
+});
+
+test('Review 18: queued and running jobs, evaluation and unavailable accounts disable buttons and both drag sources', async () => {
+  await withDashboard('', async ({ stats, get, tick, posts }) => {
+    const id = 'abcd12345678';
+    const a = { id, state: 'ready', week: 2 };
+    const card = { dataset: { id }, querySelector: () => ({}), removeAttribute() { delete this.dataset.account; } };
+    get('filter').value = 'all';
+    get('pool').children.push(card);
+    stats.accounts = [a, { id: 'abcd12345679', state: 'ready', week: 2 }];
+    async function check(disabled, runDisabled) {
+      await tick();
+      const html = get('luna-list').innerHTML.split('</article>')[0];
+      assert.ok(html.includes('data-test="' + id + '"'));
+      assert.equal(/data-test="[^"]+" disabled/.test(html), disabled, html);
+      assert.equal(html.includes('draggable="true"'), !disabled);
+      assert.equal(card.draggable, !disabled);
+      assert.equal(typeof card.ondragstart === 'function', !disabled);
+      assert.equal(get('run').disabled, runDisabled);
+      if (disabled) {
+        assert.doesNotMatch(html, /随时可测/);
+        get('luna-drop').ondrop({ preventDefault() {}, dataTransfer: { getData: () => id } });
+        assert.equal(posts.length, 0);
+      }
+    }
+    await check(false, false);
+    for (const state of ['off', 'busy', 'cooling', 'login', 'quota', 'unknown']) {
+      a.state = state;
+      await check(true, false);
+    }
+    a.state = 'ready';
+    await check(false, false);
+    stats.autoTest.running = true;
+    await check(true, true);
+    stats.autoTest.running = false;
+    await check(false, false);
+    stats.evaluating = true;
+    await check(true, true);
+    stats.evaluating = false;
+    for (const state of ['queued', 'running']) {
+      stats.tests = [{ id: 'abcd12345679', state }];
+      await check(true, true);
+    }
+    stats.tests = [];
+    await check(false, false);
+  });
+});
+
+test('Review 19: page GET /evaluation reports a real Relay directory failure and recovers', () => {
+  isolatedHost(async () => {
+    const { default: http } = await import('node:http');
+    const { default: assert } = await import('node:assert/strict');
+    const { mkdirSync, writeFileSync, unlinkSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { once } = await import('node:events');
+    const listen = async server => {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      return server.address().port;
+    };
+    const close = server => new Promise(resolve => server.close(resolve));
+    const probe = http.createServer();
+    process.env.CODEX_RELAY_PORT = String(await listen(probe));
+    const { createRelay, RELAY_PORT } = await import('./relay/server.mjs');
+    const { startCodexRelayPage } = await import('./service.mjs');
+    const dir = process.env.MAGPIE_RELAY_DATA_DIR;
+    const reports = join(dir, 'reports');
+    writeFileSync(reports, 'not a directory');
+    const upstream = http.createServer((req, res) => res.end('{"data":[]}'));
+    const relay = createRelay({ port: await listen(upstream), dataDir: dir, syncRestProxies: null });
+    await close(probe);
+    relay.server.listen(RELAY_PORT, '127.0.0.1');
+    await once(relay.server, 'listening');
+    const original = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return original.call(this, 0, '127.0.0.1'); };
+    const { server } = startCodexRelayPage();
+    await once(server, 'listening');
+    try {
+      const read = () => fetch('http://127.0.0.1:' + server.address().port + '/evaluation');
+      const bad = await read();
+      assert.equal(bad.status, 503);
+      assert.deepEqual(await bad.json(), { error: 'reports_unavailable' });
+      unlinkSync(reports);
+      mkdirSync(reports);
+      const recovered = await read();
+      assert.equal(recovered.status, 200);
+      assert.deepEqual((await recovered.json()).runs, []);
+    } finally { await Promise.all([server, relay.server, upstream].map(close)); }
+  });
+});
+
+for (const attempts of [1, 3]) {
+  test('R2-01: a failed Luna verdict follows a unique workspace change after ' + attempts + ' attempt(s)', async () => {
+    await withFingerprintRelay(async ({ state, account, dir, id, file, manual, restart, stats }) => {
+      state.options = { autoTestEnabled: false };
+      let relay = await restart();
+      const blocked = join(dir, 'rest.json.' + process.pid + '.tmp');
+      mkdirSync(blocked);
+      state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+        analysis: { prediction: 'gpt-5.6-luna', used_outputs: attempts === 1 ? 3 : 2 } }] };
+      for (let i = 0; i < attempts; i++) {
+        assert.equal((await manual()).status, 202);
+        await relay.pollLunaTests();
+      }
+      assert.equal((await stats()).tests[0].error, 'rest_persist_failed');
+      const plus = makeAccount({ pin: 'codex/plus', user: 'p1@example.com · Plus' });
+      const next = idOf(plus.pin);
+      state.accounts = [plus];
+      await relay.sync();
+      assert.equal(relay.pool.state(relay.pool.entries.get(next)), 'off');
+      relay = await restart();
+      assert.throws(() => relay.pool.pick({ model: astraModel }), { status: 503 });
+      renameSync(blocked, blocked + '.old');
+      await relay.sync();
+      assert.equal(relay.rest.get(next).job, 'job-' + attempts);
+      assert.equal(relay.rest.get(id), null);
+      assert.equal((await stats()).restPersistError, '');
+      if (attempts === 3) assert.equal(JSON.parse(readFileSync(file)).rounds[id], undefined);
+      assert.equal(state.posts, attempts);
+    });
+  });
+}
+
+test('R2-01: failed audio holds respect ambiguous workspaces and clear both PINs on manual release', async () => {
+  await withFingerprintRelay(async ({ state, account, id, restart, stats, respond }) => {
+    state.options = { autoTestEnabled: false };
+    const relay = await restart();
+    const { rest, server, pool, sync } = relay;
+    const file = rest.file;
+    writeFileSync(file, '{"records":[]}');
+    rest.file = join(file, 'bad');
+    state.forward = res => res.writeHead(400).end('{"error":{"code":"audio_not_supported"}}');
+    assert.equal((await respond(true)).status, 400);
+    for (let i = 0; i < 40; i++) { if ((await stats()).tests.some(t => t.jobId === 'job-1')) break; await nextTurn(); }
+    assert.equal(state.posts, 1);
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-5.6-luna', used_outputs: 3 } }] };
+    await relay.pollLunaTests();
+    assert.ok((await stats()).restPersistError);
+    const plus = makeAccount({ pin: 'codex/plus', user: 'p1@example.com · Plus' });
+    const other = makeAccount({ pin: 'codex/pro', user: 'p1@example.com · Pro' });
+    state.accounts = [plus, other];
+    await sync();
+    for (const a of state.accounts) assert.equal(pool.state(pool.entries.get(idOf(a.pin))), 'ready');
+    const team = { ...account, pin: 'codex/team', user: account.user.toUpperCase() };
+    const next = idOf(team.pin);
+    state.accounts = [plus, team];
+    await sync();
+    assert.equal(pool.state(pool.entries.get(next)), 'off');
+    assert.equal(pool.state(pool.entries.get(idOf(plus.pin))), 'ready');
+    rest.file = file;
+    const body = JSON.stringify({ id: next, force: true, retest: false });
+    assert.equal((await relayPost(server, '/rest/mark', body)).status, 200);
+    assert.equal((await relayPost(server, '/rest/release', body)).status, 200);
+    assert.equal(pool.state(pool.entries.get(next)), 'ready');
+    assert.equal((await stats()).restPersistError, '');
+    state.accounts = [account];
+    await sync();
+    assert.equal(pool.state(pool.entries.get(id)), 'ready');
+  });
+});
+
+test('R2-01: a rest-only refresh cannot reopen the old PIN while an audio hold moves by email', async () => {
+  await withFingerprintRelay(async ({ state, account, restart, stats, respond }) => {
+    state.options = { autoTestEnabled: false };
+    const relay = await restart();
+    const { rest, pool, sync, enforceRest } = relay;
+    writeFileSync(rest.file, '{"records":[]}');
+    rest.file = join(rest.file, 'blocked');
+    state.forward = res => res.writeHead(400).end('{"error":{"code":"unsupported_audio"}}');
+    assert.equal((await respond(true)).status, 400);
+    for (let i = 0; i < 40; i++) { if ((await stats()).tests.some(t => t.jobId === 'job-1')) break; await nextTurn(); }
+    assert.equal(state.posts, 1);
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-5.6-luna', used_outputs: 3 } }] };
+    await relay.pollLunaTests();
+    await sync();
+    assert.equal(pool.report().accounts[0].state, 'off');
+    const plus = makeAccount({ pin: 'codex/plus', user: 'p1@example.com · Plus' });
+    state.accounts = [plus];
+    await enforceRest();
+    assert.throws(() => pool.pick({ model: astraModel }), { status: 503 });
+    state.accounts = [account, plus];
+    await sync();
+    assert.equal(pool.state(pool.entries.get(idOf(plus.pin))), 'off');
+    assert.equal(pool.state(pool.entries.get(idOf(account.pin))), 'ready');
+  });
+});
+
+test('R2-02: SSE status and status_code on each layer override generic errors below HTTP throttles', async () => {
+  for (const status of [429, 529]) {
+    for (const field of ['status', 'status_code']) {
+      for (const layer of ['event', 'response', 'error']) {
+        const error = { code: 'invalid_request_error', message: 'out of its allowance', retry_after: 120 };
+        const response = { error }, event = { type: 'error', response };
+        ({ event, response, error })[layer][field] = status;
+        const disabled = [], now = () => 1_700_000_000_000;
+        const { pool } = trafficPool({ now, pool: new Pool({ now, disableAccount: async a => disabled.push(a.id) }) });
+        const lease = pool.pick({ model: astraModel });
+        const observe = httpStatus => {
+          const monitor = new Monitor(httpStatus, {}, true);
+          monitor.write(Buffer.from('data: ' + JSON.stringify(event) + '\n\n'));
+          return monitor.finish();
+        };
+        const result = observe(200);
+        assert.equal(result.status, status, layer + '.' + field);
+        const httpStatus = status === 429 ? 529 : 429;
+        assert.equal(observe(httpStatus).status, httpStatus);
+        pool.release(lease, result);
+        await nextTurn();
+        assert.equal(pool.delay(lease.id), 120000);
+        assert.deepEqual(disabled, status === 429 ? [lease.id] : []);
+        assert.notEqual(pool.pick({ model: astraModel }).id, lease.id);
+      }
+    }
+  }
+});
+
+test('R2-03: invalid input_audio fields do not isolate or change provider settings', async () => {
+  await withFingerprintRelay(async ({ state, restart, stats, respond }) => {
+    const changes = [];
+    state.options = { disableAccount: async a => changes.push(a.id), syncRestProxies: async users => changes.push(users) };
+    await restart();
+    for (const path of ['input_audio.data', 'input_audio.url', 'input_audio.data must be nonempty', 'input_audio._key']) {
+      state.forward = res => res.writeHead(400).end(JSON.stringify({ error: {
+        code: 'invalid_request_error', message: 'Invalid value: ' + path } }));
+      assert.equal((await respond(true)).status, 400);
+      const info = await stats();
+      assert.equal(info.audioRejects, 0, path);
+      assert.equal(info.rest.length, 0);
+      assert.equal(info.accounts[0].state, 'ready');
+      assert.deepEqual(changes, []);
+    }
+    for (const value of ["'input_audio'", '"input_audio".', 'input_audio.', 'input_audio. Try text', 'input_audio.)']) {
+      assert.equal(isAudioUnsupportedError('', 'Invalid value: ' + value), true, value);
+    }
+    assert.equal(isAudioUnsupportedError('', 'This model does not support input_audio'), true);
+  });
+});
+
+for (const restored of ['rest', 'confirmed', 'unconfirmed']) {
+  test('R2-04: the first empty cold snapshot preserves ' + restored + ' until a second observation', async () => {
+    for (const returns of [true, false]) {
+      await withFingerprintRelay(async ({ state, account, dir, id, manual, restart }) => {
+        state.options = { autoTestEnabled: false };
+        if (restored === 'rest') {
+          const registry = new RestRegistry({ file: join(dir, 'rest.json'), jobs: join(dir, 'jobs') });
+          registry.mark(id, account.user, {}, state.now - restDuration - 1);
+        } else {
+          writeFixture(join(dir, restored === 'confirmed' ? 'tests.json' : 'tests.json.pending'), { tests: [{
+            id, user: account.user, jobId: restored === 'confirmed' ? 'job-1' : null,
+            state: 'running', startedAt: new Date(state.now).toISOString()
+          }] });
+        }
+        state.accounts = [];
+        const { pool, rest, sync, enforceRest, getTests } = await restart();
+        if (restored === 'rest') assert.equal(rest.get(id).missingSince, undefined);
+        else {
+          assert.equal(pool.reservations.size, 1);
+          assert.equal(getTests()[0].state, 'running');
+        }
+        if (returns) {
+          state.accounts = [account];
+          await sync();
+          assert.equal(pool.state(pool.entries.get(id)), restored === 'rest' ? 'off' : 'busy');
+          assert.equal((await manual()).status, 409);
+          assert.equal(state.posts, 0);
+        } else {
+          await enforceRest();
+          if (restored === 'rest') assert.ok(rest.get(id).missingSince);
+          else {
+            assert.equal(pool.reservations.size, 0);
+            assert.equal(getTests()[0].error, 'account_revoked');
+          }
+        }
+      });
+    }
+  });
+}
+
+for (const failure of ['truncated', 'interrupted', 'timeout', 'no id']) {
+  test('R2-05: ' + failure + ' after POST keeps the original reservation across restart', async t => {
+    await withFingerprintRelay(async ({ state, id, dir, manual, restart }) => {
+      state.options = { autoTestEnabled: false };
+      let relay = await restart();
+      const timeout = AbortSignal.timeout, abort = new AbortController();
+      if (failure === 'timeout') {
+        t.mock.method(AbortSignal, 'timeout', ms => ms === 10000 && !abort.signal.aborted ? abort.signal : timeout(ms));
+      }
+      state.createReply = res => {
+        if (failure === 'timeout') return abort.abort(new DOMException('timeout', 'TimeoutError'));
+        if (failure === 'no id') return res.writeHead(200).end('{}');
+        res.writeHead(202, { 'content-type': 'application/json' });
+        if (failure === 'truncated') return res.end('{"id":');
+        res.write('{"id":');
+        setImmediate(() => res.destroy());
+      };
+      const started = state.now;
+      const result = await manual();
+      assert.equal(result.status, failure === 'timeout' ? 504 : failure === 'no id' ? 503 : 502);
+      assert.equal(relay.pool.reservations.size, 1);
+      const pending = JSON.parse(readFileSync(join(dir, 'tests.json.pending'))).tests[0];
+      assert.equal(pending.id, id);
+      assert.equal(Date.parse(pending.startedAt), started);
+      for (const reboot of [false, true]) {
+        if (reboot) {
+          state.now += 20 * 60000;
+          relay = await restart();
+        }
+        await relay.pollLunaTests();
+        assert.equal(relay.pool.reservations.get(id)?.error, 'fingerprint_job_unconfirmed');
+        assert.equal(relay.pool.pick({ model: astraModel }), undefined);
+        assert.equal((await manual()).status, 409);
+        assert.equal(state.posts, 1);
+      }
+      state.now++;
+      await relay.pollLunaTests();
+      assert.equal(relay.pool.reservations.size, 0);
+      assert.equal(relay.getTests()[0].error, 'fingerprint_job_timeout');
+      state.createReply = null;
+      assert.equal((await manual()).status, 202);
+      assert.equal(state.posts, 2);
+    });
+  });
+}
+
+test('R2-06: queued JSON and errored choices cannot teach success, affinity, afterglow or quarantine', () => {
+  const now = () => 1_700_000_000_000;
+  function observe(events, stream) {
+    const monitor = new Monitor(200, { 'openai-model': 'gpt-5.6-luna' }, stream);
+    for (const event of events) {
+      const data = JSON.stringify(event);
+      monitor.write(Buffer.from(stream ? 'data: ' + data + '\n\n' : data));
+    }
+    return monitor.finish();
+  }
+  function check(event, stream) {
+    const pool = new Pool({ now });
+    const user = 'unsettled@example.org';
+    pool.replace([makeAccount({ pin: 'codex/unsettled', user })], [makeCard({ user, readAt: now() })]);
+    for (let i = 0; i < 3; i++) {
+      const lease = pool.pick({ model: astraModel, session: 's' });
+      const result = observe([{ id: 'resp_test', ...event }], stream);
+      if (event.choices) assert.equal(result.failed, true);
+      pool.release(lease, result);
+    }
+    const row = pool.report().accounts[0];
+    assert.equal(row.ok, 0, JSON.stringify(event));
+    assert.equal(row.state, 'ready');
+    assert.equal(pool.lookup('s'), undefined);
+    assert.equal(pool.lookup('resp_test'), undefined);
+    assert.equal(pool.quality.size, 0);
+    assert.equal(Boolean(row.lastSuccessfulAt), false);
+    assert.equal([...pool.totals.values()][0].ok, 0);
+  }
+  for (const status of ['queued', 'in_progress']) {
+    check({ status }, false);
+    check({ response: { status } }, false);
+  }
+  for (const stream of [true, false]) {
+    for (const choice of [{ finish_reason: 'error' }, { finish_reason: 'stop', error: { code: 'failed' } }]) {
+      check({ choices: [{ finish_reason: 'stop' }, choice] }, stream);
+    }
+  }
+  const done = observe([{ type: 'response.created', response: { status: 'queued' } },
+    { type: 'response.in_progress', response: { status: 'in_progress' } },
+    { type: 'response.completed', response: { status: 'completed' } }], true);
+  assert.equal(done.status, 200);
+  assert.ok(!done.incomplete && !done.failed);
+});
+
+for (const timing of ['before lookup', 'during lookup']) {
+  test('R2-07: manual fingerprint checks availability ' + timing + ' and sends no POST', async () => {
+    for (const reason of [429, 529, 'quota', 'sync']) {
+      await withFingerprintRelay(async ({ state, account, id, manual, restart }) => {
+        state.options = { autoTestEnabled: false };
+        const { pool, sync } = await restart();
+        const block = async () => {
+          if (reason === 'sync') pool.markSyncFailed();
+          else if (reason === 'quota') {
+            state.cards = [makeCard({ user: account.user, readAt: state.now, short: 100 })];
+            await sync();
+          } else if (timing === 'before lookup') {
+            pool.release(pool.pick({ model: astraModel }), { status: reason, retryMs: 120000 });
+          } else pool.pause(id, 120000);
+        };
+        if (timing === 'before lookup') await block();
+        else state.beforeToken = block;
+        assert.equal((await manual()).status, 409, String(reason));
+        assert.equal(state.posts, 0);
+        assert.equal(pool.reservations.size, 0);
+      });
+    }
+  });
+}
+
+test('R2-08: hosts recover a dead repair owner and a stale legacy link without serving the candidate', () => {
+  isolatedHost(async () => {
+    const { default: assert } = await import('node:assert/strict');
+    const { spawnSync } = await import('node:child_process');
+    const { default: fs, readFileSync, writeFileSync, existsSync, utimesSync, renameSync } = await import('node:fs');
+    const { syncBuiltinESMExports } = await import('node:module');
+    const { join } = await import('node:path');
+    const { once } = await import('node:events');
+    const { default: http } = await import('node:http');
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+    const { DATA_DIR: dir } = await import('./relay/config.mjs');
+    const file = join(dir, 'page-token.txt'), lock = file + '.repair';
+    const candidate = '11111111-1111-1111-1111-111111111111';
+    const committed = '22222222-2222-2222-2222-222222222222';
+    let blocked = 0;
+    fs.renameSync = (from, to) => {
+      if (to === file && blocked > 0) {
+        blocked--;
+        throw Object.assign(new Error('file in use'), { code: 'EPERM' });
+      }
+      return renameSync(from, to);
+    };
+    syncBuiltinESMExports();
+    for (const mode of ['dead', 'legacy', 'active']) {
+      writeFileSync(file, 'truncated');
+      if (mode === 'dead') {
+        const child = spawnSync(process.execPath, ['--input-type=module', '-e',
+          "import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';" +
+          "const link = fs.linkSync; fs.linkSync = (src, dest) => { link(src, dest); if (dest.endsWith('.repair')) process.exit(71); };" +
+          "syncBuiltinESMExports(); (await import('./service.mjs')).startCodexRelayPage()"
+        ], { timeout: 3000 });
+        assert.equal(child.status, 71);
+        assert.equal(existsSync(lock), true);
+      } else {
+        writeFileSync(lock, candidate);
+        if (mode === 'legacy') {
+          utimesSync(lock, new Date(0), new Date(0));
+          blocked = 2; // Both hosts must recover on a later page request.
+        }
+      }
+      const hosts = [];
+      try {
+        for (let i = 0; i < 2; i++) {
+          const { startCodexRelayPage } = await import('./service.mjs?' + mode + i);
+          const { server } = startCodexRelayPage({ dataDir: dir });
+          hosts.push(server);
+          await once(server, 'listening');
+        }
+        const pages = hosts.map(server => fetch('http://127.0.0.1:' + server.address().port));
+        if (mode === 'active') {
+          assert.equal(readFileSync(file, 'utf8'), 'truncated');
+          assert.equal(readFileSync(lock, 'utf8'), candidate);
+          writeFileSync(lock, committed);
+          renameSync(lock, file);
+        }
+        for (const page of await Promise.all(pages)) {
+          assert.equal(page.status, 200, mode);
+          const saved = readFileSync(file, 'utf8');
+          assert.match(saved, /^[a-f0-9-]{36}$/);
+          assert.equal((await page.text()).match(/name="relay-view" content="([^"]+)"/)[1], saved);
+          if (mode === 'active') assert.equal(saved, committed);
+          else assert.notEqual(saved, candidate);
+        }
+        assert.equal(existsSync(lock), false);
+      } finally { await Promise.all(hosts.map(server => new Promise(resolve => server.close(resolve)))); }
+    }
+  });
+});
+
+test('UX-01: /rest/release and releaseReturning refresh only the released account and tolerate refresh failures', async () => {
+  await withFingerprintRelay(async ({ state, account, id, restart }) => {
+    const refreshed = [];
+    const peer = makeAccount({ pin: 'codex/peer', user: 'peer@example.com · Team' });
+    const peerId = idOf(peer.pin);
+    state.accounts = [account, peer];
+    state.options = {
+      autoTestEnabled: false,
+      refreshAccountQuota: async acc => {
+        refreshed.push(acc.user);
+        if (state.failRefresh) throw new Error('refresh_down');
+      }
+    };
+    const { rest, server, sync } = await restart();
+    rest.mark(id, account.user, { job: 'expired-job' }, state.now, 'luna');
+    rest.mark(peerId, peer.user, { job: 'still-resting' }, state.now, 'luna');
+    state.accounts = [peer];
+    await sync();
+    assert.ok(rest.get(id).missingSince);
+    state.now += restDuration + 1000;
+    rest.mark(peerId, peer.user, { job: 'still-resting' }, state.now, 'luna');
+    state.accounts = [account, peer];
+    await sync();
+    assert.deepEqual(refreshed, [account.user]);
+
+    refreshed.length = 0;
+    rest.mark(id, account.user, { job: 'manual-release' }, state.now, 'luna');
+    state.failRefresh = true;
+    const res = await fetch('http://127.0.0.1:' + server.address().port + '/rest/release', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-confirm-release': '1' },
+      body: JSON.stringify({ id, force: true, retest: false })
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.released, true);
+    assert.equal(body.quotaRefreshed, false);
+    assert.deepEqual(refreshed, [account.user]);
+    assert.ok(rest.get(peerId));
+  });
+});
+
+test('UX-02: /rest/release defaults retest=true across unknown->ready and testBusy, explicit false opts out', async () => {
+  await withFingerprintRelay(async ({ state, account, id, restart, stats }) => {
+    state.options = { autoTestEnabled: true };
+    const { rest, server, sync, pollLunaTests } = await restart();
+    rest.mark(id, account.user, { job: 'r1' }, state.now, 'luna');
+    state.cards = [{ ...makeCard({ user: account.user, readAt: state.now }), windows: [] }];
+    await sync();
+
+    const release = body => fetch('http://127.0.0.1:' + server.address().port + '/rest/release', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-confirm-release': '1' },
+      body: JSON.stringify(body)
+    });
+    const res1 = await release({ id, force: true });
+    assert.equal(res1.status, 200);
+    assert.equal((await res1.json()).retestQueued, true);
+    for (let i = 0; i < 10; i++) await nextTurn();
+    assert.equal(state.posts, 0);
+
+    // Once quota card transitions unknown -> ready, delayed auto-test fires automatically.
+    state.cards = [makeCard({ user: account.user, readAt: state.now })];
+    await sync();
+    for (let i = 0; i < 40; i++) { if ((await stats()).tests.some(t => t.jobId === 'job-1')) break; await nextTurn(); }
+    assert.equal(state.posts, 1);
+
+    // Complete that job, then verify explicit retest: false does not trigger a new test.
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-6.3-astra', used_outputs: 3 } }] };
+    await pollLunaTests();
+    rest.mark(id, account.user, { job: 'r2' }, state.now, 'luna');
+    await sync();
+    const res2 = await release({ id, force: true, retest: false });
+    assert.equal(res2.status, 200);
+    assert.equal((await res2.json()).retestQueued, false);
+    for (let i = 0; i < 10; i++) await nextTurn();
+    assert.equal(state.posts, 1);
+  });
+});
+
+test('Revoked pool: captures card error, lapsed=true, and upstream 401 without shortening 48h luna', async () => {
+  await withFingerprintRelay(async ({ state, account, id, restart, stats, respond }) => {
+    state.options = { autoTestEnabled: false };
+    const { rest, sync } = await restart();
+
+    // 1. Quota card revoked error
+    state.cards = [makeCard({ user: account.user, readAt: state.now, error: `${account.user}'s sign-in was revoked; sign in again` })];
+    await sync();
+    assert.equal(rest.get(id).kind, 'revoked');
+    assert.equal((await stats()).revokedRestDurationMs, REVOKED_REST_MS);
+    assert.equal(rest.remaining(id, state.now), REVOKED_REST_MS);
+    assert.equal(rest.remaining(id, state.now + REVOKED_REST_MS + 1), 0);
+
+    // 2. lapsed=true on account metadata
+    rest.remove(id, { recordCleared: false });
+    state.cards = [makeCard({ user: account.user, readAt: state.now })];
+    state.accounts = [{ ...account, lapsed: true }];
+    await sync();
+    assert.equal(rest.get(id).kind, 'revoked');
+    assert.equal(rest.get(id).reason, 'account_lapsed');
+
+    // 3. Never shorten an existing 48h luna record to 5h revoked
+    rest.mark(id, account.user, { prediction: 'gpt-5.6-luna', job: 'real-luna', usedOutputs: 3 }, state.now, 'luna');
+    state.cards = [makeCard({ user: account.user, readAt: state.now, error: 'The vendor revoked this sign-in; sign in again' })];
+    await sync();
+    assert.equal(rest.get(id).kind, 'luna');
+    assert.equal(rest.remaining(id, state.now), restDuration);
+
+    // 4. Upstream 401 revoked captures cleanly and disk-failure recovery preserves kind='revoked'
+    rest.remove(id, { recordCleared: false });
+    state.accounts = [account];
+    state.cards = [makeCard({ user: account.user, readAt: state.now })];
+    await sync();
+    const file = rest.file;
+    writeFileSync(file, '{"records":[]}');
+    rest.file = join(file, 'blocked');
+    state.forward = res => res.writeHead(401).end(JSON.stringify({ error: { message: 'token_revoked: sign in again' } }));
+    assert.equal((await respond(false)).status, 401);
+    for (let i = 0; i < 10; i++) await nextTurn();
+    assert.ok((await stats()).restPersistError);
+    rest.file = file;
+    await sync();
+    assert.equal(rest.get(id).kind, 'revoked');
+    assert.equal(rest.get(id).job, 'upstream-401');
+    assert.equal((await stats()).restPersistError, '');
+  });
+});
+
+test('Revoked pool: CODEX_RELAY_REVOKED_HOURS and dashboard dynamic revokedHours', async () => {
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e',
+    "import { REVOKED_REST_MS } from './relay/rest.mjs'; console.log(REVOKED_REST_MS);"
+  ], { env: { ...process.env, CODEX_RELAY_REVOKED_HOURS: '9' }, encoding: 'utf8' });
+  assert.equal(probe.status, 0);
+  assert.equal(Number(probe.stdout.trim()), 9 * 3600_000);
+
+  const html = readFileSync(fileURLToPath(new URL('../dashboard.html', import.meta.url)), 'utf8');
+  const relayHtml = readFileSync(fileURLToPath(new URL('../relay/dashboard.html', import.meta.url)), 'utf8');
+  assert.equal(createHash('sha256').update(html).digest('hex'), createHash('sha256').update(relayHtml).digest('hex'));
+  assert.match(html, /const revokedHours=s\.revokedRestDurationMs\?Math\.round\(s\.revokedRestDurationMs\/3600000\):5;/);
+  assert.match(html, /'已满 '\+hours\+' 小时 · 可在 Magpie 重新登录'/);
+  assert.match(html, /renderRestBucket\(revoked,\$\('revoked-list'\),tests,revokedHours,'revoked'\)/);
+});
+
+test('Audio verify-first: blocks immediately, settles luna with real jobId, clears hold on 3/3 astra, and falls back on failure', async () => {
+  await withFingerprintRelay(async ({ state, account, id, restart, stats, respond }) => {
+    state.options = { autoTestEnabled: false };
+    const { rest, pool, pollLunaTests } = await restart();
+    state.forward = res => res.writeHead(400).end('{"error":{"code":"audio_not_supported"}}');
+    assert.equal((await respond(true)).status, 400);
+    // Synchronously held without immediately blackholing into rest.json
+    assert.equal((await stats()).audioVerifyHolds.length, 1);
+    assert.equal(rest.get(id), null);
+    assert.equal(pool.state(pool.entries.get(id)), 'off');
+    for (let i = 0; i < 40; i++) {
+      if ((await stats()).tests.some(t => t.jobId === 'job-1')) break;
+      await nextTurn();
+    }
+    assert.equal(state.posts, 1);
+
+    // Real 3/3 Astra clears hold and restores availability
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-6.3-astra', used_outputs: 3 } }] };
+    await pollLunaTests();
+    assert.equal((await stats()).audioVerifyHolds.length, 0);
+    assert.equal(rest.get(id), null);
+    assert.equal(pool.state(pool.entries.get(id)), 'ready');
+
+    // Second audio error whose real test confirms luna records real jobId/usedOutputs
+    assert.equal((await respond(true)).status, 400);
+    for (let i = 0; i < 40; i++) {
+      if ((await stats()).tests.some(t => t.jobId === 'job-2')) break;
+      await nextTurn();
+    }
+    assert.equal(state.posts, 2);
+    state.job = { state: 'completed', results: [{ state: 'completed', target: { account: account.user },
+      analysis: { prediction: 'gpt-5.6-luna', used_outputs: 3 } }] };
+    await pollLunaTests();
+    const record = rest.get(id);
+    assert.equal(record.kind, 'luna');
+    assert.equal(record.job, 'job-2');
+    assert.equal(record.usedOutputs, 3);
+    assert.equal(record.prediction, 'gpt-5.6-luna');
+    assert.equal((await stats()).audioVerifyHolds.length, 0);
+
+    // Duplicate poll cannot alter the settled rest record
+    await pollLunaTests();
+    assert.equal(rest.get(id).job, 'job-2');
+
+    // Unavailable fingerprint test falls back cleanly to audio-unsupported isolation
+    rest.remove(id, { recordCleared: false });
+    state.reject = true;
+    const r2 = await restart();
+    state.forward = res => res.writeHead(400).end('{"error":{"code":"audio_not_supported"}}');
+    const res = await fetch('http://127.0.0.1:' + r2.server.address().port + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+      body: JSON.stringify({ model: 'gpt-6.3-astra', input: [{ content: [{ type: 'input_audio', data: 'UklGRg==' }] }] })
+    });
+    assert.equal(res.status, 400);
+    for (let i = 0; i < 20 && !r2.rest.get(id); i++) await nextTurn();
+    assert.equal(r2.rest.get(id)?.kind, 'luna');
+    assert.equal(r2.rest.get(id)?.job, 'audio-unsupported');
+  });
+});
+
+test('Header stripping: drops chatgpt-account-id/cookie always and x-codex-turn-state only without affinity or on retry', async () => {
+  await withFingerprintRelay(async ({ state, account, restart }) => {
+    const seen = [];
+    const peer = makeAccount({ pin: 'codex/peer', user: 'peer@example.com · Team' });
+    state.accounts = [account, peer];
+    state.options = { autoTestEnabled: false };
+    state.forward = (res, req) => {
+      seen.push({
+        acct: req.headers['chatgpt-account-id'],
+        cookie: req.headers.cookie,
+        turn: req.headers['x-codex-turn-state']
+      });
+      if (seen.length === 2) {
+        res.writeHead(529, { 'content-type': 'application/json' }).end('{"error":{"message":"overloaded"}}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'resp_h', model: 'gpt-6.3-astra', status: 'completed' }));
+    };
+    const { server } = await restart();
+    const send = session => fetch('http://127.0.0.1:' + server.address().port + '/v1/responses', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json', authorization: 'Bearer test',
+        'x-session-id': session, 'chatgpt-account-id': 'leak-acct',
+        cookie: 'secret=1', 'x-codex-turn-state': 'turn-xyz'
+      },
+      body: JSON.stringify({ model: 'gpt-6.3-astra', input: 'hi' })
+    });
+    assert.equal((await send('sess-1')).status, 200); // attempt 0 without affinity
+    assert.equal(seen[0].acct, undefined);
+    assert.equal(seen[0].cookie, undefined);
+    assert.equal(seen[0].turn, undefined);
+
+    assert.equal((await send('sess-1')).status, 200); // attempt 0 affinity -> 529, then retry attempt 1
+    assert.equal(seen[1].acct, undefined);
+    assert.equal(seen[1].cookie, undefined);
+    assert.equal(seen[1].turn, 'turn-xyz');
+    assert.equal(seen[2].acct, undefined);
+    assert.equal(seen[2].cookie, undefined);
+    assert.equal(seen[2].turn, undefined);
+  });
+});
+
+test('R3 edge cases: Pool.replace migrates reservation by unique user, failedMarks guards empty snapshot, string Choice error, and same-PID repair lease takeover', async () => {
+  // R3-05: Pool.replace migrates reservation on unique user PIN change
+  const now = () => 1_700_000_000_000;
+  const pool = new Pool({ now });
+  const a1 = makeAccount({ pin: 'codex/old-pin', user: 'Move@example.com · Team' });
+  pool.replace([a1], [makeCard({ user: a1.user, readAt: now() })]);
+  const resv = { id: idOf(a1.pin), user: a1.user, state: 'running' };
+  assert.equal(pool.reserve(resv), true);
+  const a2 = makeAccount({ pin: 'codex/new-pin', user: 'move@example.com · Team' });
+  pool.replace([a2], [makeCard({ user: a2.user, readAt: now() })]);
+  assert.equal(pool.reservations.get(idOf(a1.pin)), undefined);
+  assert.equal(pool.reservations.get(idOf(a2.pin)), resv);
+  assert.equal(resv.id, idOf(a2.pin));
+
+  // R3-04: failedMarks preserves account history across transient empty snapshot
+  await withFingerprintRelay(async ({ state, id, restart, stats, respond }) => {
+    state.options = { autoTestEnabled: false };
+    const { rest, sync } = await restart();
+    const file = rest.file;
+    writeFileSync(file, '{"records":[]}');
+    rest.file = join(file, 'blocked');
+    state.forward = res => res.writeHead(401).end(JSON.stringify({ error: { message: 'token_revoked: sign in again' } }));
+    assert.equal((await respond(false)).status, 401);
+    for (let i = 0; i < 10; i++) await nextTurn();
+    assert.ok((await stats()).restPersistError);
+    const prev = state.accounts;
+    state.accounts = [];
+    await sync();
+    assert.equal((await stats()).accounts.length, 1); // transient empty snapshot ignored
+    state.accounts = prev;
+    rest.file = file;
+    await sync();
+    assert.equal(rest.get(id).kind, 'revoked');
+  });
+
+  // R3-06: string choice error fails observation and never teaches success
+  const mon = new Monitor(200, { 'openai-model': 'gpt-6.3-astra' }, false);
+  mon.write(Buffer.from(JSON.stringify({ id: 'resp_err', choices: [{ error: 'boom' }] })));
+  assert.equal(mon.finish().failed, true);
+
+  // R3-09: same-PID expired repair lease can be taken over cleanly
+  isolatedHost(async () => {
+    const { default: assert } = await import('node:assert/strict');
+    const { readFileSync, writeFileSync, existsSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { once } = await import('node:events');
+    const { default: http } = await import('node:http');
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function () { return listen.call(this, 0, '127.0.0.1'); };
+    const { DATA_DIR: dir } = await import('./relay/config.mjs');
+    const file = join(dir, 'page-token.txt'), lock = file + '.repair';
+    writeFileSync(file, 'bad');
+    writeFileSync(lock, JSON.stringify({
+      pid: process.pid, threadId: 99, instanceId: 'old-worker',
+      createdAt: Date.now() - 60_000, updatedAt: Date.now() - 60_000
+    }));
+    const { startCodexRelayPage } = await import('./service.mjs?r309=' + Date.now());
+    const { server } = startCodexRelayPage({ dataDir: dir });
+    await once(server, 'listening');
+    try {
+      const page = await fetch('http://127.0.0.1:' + server.address().port);
+      assert.equal(page.status, 200);
+      const saved = readFileSync(file, 'utf8');
+      assert.match(saved, /^[a-f0-9-]{36}$/);
+      assert.notEqual(saved, 'dead-candidate');
+      assert.equal(existsSync(lock), false);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
 });

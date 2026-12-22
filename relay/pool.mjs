@@ -1,10 +1,11 @@
 import { assess, evidenceState, newQuality, recordEvidence, modelName } from './evidence.mjs';
-import { emailOf, normalize } from './rest.mjs';
+import { emailOf, normalize, isLoginRevokedSignal } from './rest.mjs';
 import { createHash } from 'node:crypto';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
 const MIN = 60000;
 const MAX_WAIT = 60000;
+export const MAX_RETRY_MS = 24 * 60 * MIN;
 const MAX_QUEUE = 32;
 const QUOTA_AGE = 30 * MIN;
 const WARNING_LIMIT = 80;
@@ -17,7 +18,7 @@ export { problem };
 const modelNames = model => {
   if (typeof model !== 'string' || model.length === 0) return [];
   if (model.startsWith('codex/')) return [model, model.slice(6)];
-  return model === 'gpt-6.3-astra' ? [model] : [];
+  return model === 'gpt-6.3-astra' ? [model, 'codex/' + model] : [];
 };
 
 export function pickPreferredQuotaCard(existing, candidate) {
@@ -58,7 +59,7 @@ export function snapshot(accounts, cards, now) {
     const readAt = Date.parse(q?.readAt) || 0;
     let reason = '';
     if (a.on !== true) reason = 'off';
-    else if (/token_revoked|sign-in has expired|invalidated oauth|sign in again/i.test(String(q?.error || q?.readError || ''))) reason = 'login';
+    else if (a.lapsed === true || isLoginRevokedSignal(q?.error) || isLoginRevokedSignal(q?.readError)) reason = 'login';
     else if (q?.held || windows.some(w => w.used >= 100)) reason = 'quota';
     else if (!q || q.error || q.readError || !windows.length || windows.some(w => !Number.isFinite(w.used) || w.used < 0)
       || readAt < now - QUOTA_AGE) reason = 'unknown';
@@ -73,14 +74,30 @@ export function snapshot(accounts, cards, now) {
   return list;
 }
 
+const hourFields = ['calls','ok','failed','cancelled','incomplete','observed','mismatch','conflict','effort','ms'];
+const successful = result => result.status >= 200 && result.status < 300 &&
+  !result.incomplete && !result.failed && !result.observationError;
+function hourTotals(row = {}) {
+  const totals = {};
+  for (const field of hourFields) {
+    const value = row[field];
+    totals[field] = Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  }
+  return totals;
+}
+
 export class Pool {
-  constructor({ now = Date.now, maxWait = MAX_WAIT, save = () => {}, restored = {}, disableAccount = null, isRested = null } = {}) {
+  constructor({ now = Date.now, maxWait = MAX_WAIT, save = null, restored = {}, disableAccount = null, isRested = null } = {}) {
     this.now = now;
     this.isRested = isRested;
     this.save = save;
+    this.saveTimer = null;
+    this.dirty = false;
     this.disableAccount = disableAccount;
     this.disablePending = new Set();
-    this.disabledIds = new Set();
+    this.syncSeq = 0;
+    this.disabledIds = new Map();
+    this.reservations = new Map();
     this.maxWait = maxWait;
     this.entries = new Map();
     this.metrics = new Map();
@@ -92,32 +109,107 @@ export class Pool {
     this.failedSync = false;
     this.quality = new Map(Object.entries(restored.__evidenceV2 || {}).filter(([key,record]) =>
       /^[a-f0-9]{12}:[a-z0-9._/-]{1,96}$/.test(key) && record && Array.isArray(record.mismatchTimes)));
-    this.totals = new Map(Object.entries(restored.__hours || {}).filter(([hour]) =>
-      Number.isInteger(Number(hour)) && Number(hour)>Math.floor(now()/3600000)-168));
+    this.totals = new Map();
+    const current = Math.floor(this.created / 3600000);
+    const hours = restored.__hours;
+    if (hours && typeof hours === 'object' && !Array.isArray(hours)) {
+      for (let hour = Math.max(0, current - 167); hour <= current; hour++) {
+        const row = hours[hour];
+        if (row && typeof row === 'object' && !Array.isArray(row)) this.totals.set(String(hour), hourTotals(row));
+      }
+    }
     this.pauses = new Map(Object.entries(restored).filter(([key, until]) =>
-      /^(all|[0-9a-f]{12})$/.test(key) && Number.isFinite(until) && until > now()));
+      /^(all|[0-9a-f]{12})$/.test(key) && Number.isFinite(until) && until > this.created)
+      .map(([key, until]) => [key, Math.min(until, this.created + MAX_RETRY_MS)]));
   }
 
-  replace(accounts, cards, blockedIds) {
+  alignClocks(accounts) {
+    const metrics = accounts.map(a => this.metrics.get(a.id));
+    const live = metrics.filter(m => !m.rejoining && Number.isFinite(m.finish) && m.finish > 0);
+    const floor = live.length ? Math.min(...live.map(m => m.finish)) : 0;
+    for (const m of metrics) {
+      if (!Number.isFinite(m.finish) || m.finish <= 0) m.finish = floor;
+      else if (m.rejoining) m.finish = Math.max(m.finish, floor);
+      m.rejoining = false;
+    }
+  }
+
+  replace(accounts, cards, blockedIds, snapshotSeq = ++this.syncSeq) {
+    this.syncSeq = Math.max(this.syncSeq, snapshotSeq);
     const next = snapshot(accounts, cards, this.now());
+    const previous = this.entries;
+    const uniqueByUser = entries => {
+      const result = new Map();
+      const duplicates = new Set();
+      for (const entry of entries.values()) {
+        const user = normalize(entry.user);
+        if (!user || duplicates.has(user)) continue;
+        if (result.has(user)) {
+          result.delete(user);
+          duplicates.add(user);
+        } else result.set(user, entry);
+      }
+      return result;
+    };
+    const oldByUser = uniqueByUser(previous);
+    const newByUser = uniqueByUser(new Map(next.map(entry => [entry.id, entry])));
+    for (const [user, oldEntry] of oldByUser) {
+      if (newByUser.has(user)) {
+        const newEntry = newByUser.get(user);
+        if (newEntry.id !== oldEntry.id && !this.reservations.has(newEntry.id)) {
+          const owner = this.reservations.get(oldEntry.id);
+          if (owner) {
+            this.reservations.delete(oldEntry.id);
+            owner.id = newEntry.id;
+            owner.user = newEntry.user;
+            owner.email = newEntry.email;
+            this.reservations.set(newEntry.id, owner);
+          }
+          const metric = this.metrics.get(oldEntry.id);
+          if (metric && !this.metrics.has(newEntry.id)) this.metrics.set(newEntry.id, metric);
+          const disabled = this.disabledIds.get(oldEntry.id);
+          if (disabled && !this.disabledIds.has(newEntry.id)) this.disabledIds.set(newEntry.id, disabled);
+          const paused = this.pauses.get(oldEntry.id);
+          if (paused && !this.pauses.has(newEntry.id)) this.pauses.set(newEntry.id, paused);
+        }
+      }
+    }
     for (const account of next) {
-      if (blockedIds?.has(account.id)) {
+      const disabled = this.disabledIds.get(account.id);
+      if (disabled && snapshotSeq > disabled.disableSeq) {
+        // A locally forced off or a missing on flag is not an upstream acknowledgement.
+        if (!account.enabled && accounts.some(a => a.pin === account.pin && a.on === false)) {
+          disabled.observedOff = Math.max(disabled.observedOff, snapshotSeq);
+        } else if (account.enabled && disabled.observedOff && snapshotSeq > disabled.observedOff) {
+          this.disabledIds.delete(account.id);
+        }
+      }
+      if (blockedIds?.has(account.id) || this.disabledIds.has(account.id)) {
         account.enabled = false;
         account.reason = 'off';
-        continue;
       }
-      if (account.enabled) this.disabledIds.delete(account.id);
-      else if (this.disabledIds.has(account.id)) account.reason = 'off';
     }
+    const available = [];
+    for (const a of next) {
+      if (!this.metrics.has(a.id)) this.metrics.set(a.id, {
+        active: 0, assigned: 0, ok: 0, errors: 0, cancelled: 0,
+        elapsed: 0, last: 0, lastSuccessfulAt: 0, finish: 0, sticky: 0, cache: 0
+      });
+      const metric = this.metrics.get(a.id);
+      if (!this.entries.has(a.id) || this.entries.get(a.id).reason) metric.rejoining = true;
+      if (a.reason || quotaUsage(a) >= SOFT_LIMIT || this.delay(a.id) || this.isRested?.(a) ||
+          this.disablePending.has(a.id) || this.reservations.has(a.id) || this.qualityState(a.id) === 'quarantined') {
+        metric.rejoining = true;
+      } else available.push(a);
+    }
+    this.alignClocks(available);
     this.entries = new Map(next.map(a => [a.id, a]));
+    for (const [id, owner] of this.reservations) {
+      const entry = this.entries.get(id);
+      if (!entry?.enabled || normalize(entry.user) !== normalize(owner.user)) this.reservations.delete(id);
+    }
     for (const [id, m] of this.metrics) {
       if (!this.entries.has(id) && m.active === 0) this.metrics.delete(id);
-    }
-    for (const { id } of next) {
-      if (!this.metrics.has(id)) this.metrics.set(id, {
-        active: 0, assigned: 0, ok: 0, errors: 0, cancelled: 0,
-        elapsed: 0, last: 0, finish: 0, sticky: 0, cache: 0
-      });
     }
     for (const [key,record] of this.quality) {
       if (!record.last || this.now()-record.last.time>7*24*60*MIN) this.quality.delete(key);
@@ -135,6 +227,22 @@ export class Pool {
     };
   }
 
+  scheduleSave(immediate = false) {
+    if (!this.save) return;
+    this.dirty = true;
+    if (immediate) return this.flush();
+    // Bound the delay even under continuous traffic. Build the snapshot only at flush.
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => this.flush(), 1500);
+    this.saveTimer.unref?.();
+  }
+
+  flush() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    if (this.dirty && this.save(this.persist()) !== false) this.dirty = false;
+  }
+
   evidence(id,model) {
     return this.quality.get(id+':'+modelName(model));
   }
@@ -146,12 +254,12 @@ export class Pool {
   track(id,job,result,ms) {
     const now=this.now();
     const evidence=assess(job.model,job.effort,result.quality);
-    const success=result.status>=200 && result.status<300 && !result.incomplete && !result.failed;
     const hour=String(Math.floor(now/3600000));
     for (const key of this.totals.keys()) if (+key <= +hour-168) this.totals.delete(key);
-    const totals=this.totals.get(hour) || {calls:0,ok:0,failed:0,cancelled:0,incomplete:0,observed:0,mismatch:0,conflict:0,effort:0,ms:0};
+    const totals = this.totals.get(hour) || hourTotals();
+    let urgent = false;
     totals.calls++;
-    if (success) {
+    if (successful(result)) {
       totals.ok++;
       totals.ms+=ms;
       if (evidence.identity!=='unknown') totals.observed++;
@@ -160,19 +268,25 @@ export class Pool {
       if (evidence.effortMismatch) totals.effort++;
       const key=id+':'+evidence.asked;
       const record=this.quality.get(key) || newQuality();
+      // Persist both advances and resets of the quarantine streak across restarts.
+      urgent = evidence.identity === 'mismatch' || record.mismatchTimes.length > 0;
       recordEvidence(record,evidence,now);
       this.quality.set(key,record);
     } else if (result.status===499) totals.cancelled++;
     else if (result.incomplete) totals.incomplete++;
     else totals.failed++;
+    for (const field of hourFields) totals[field] = Math.min(totals[field], Number.MAX_SAFE_INTEGER);
     this.totals.set(hour,totals);
+    this.scheduleSave(urgent);
     return evidence;
   }
 
   canHandle(model) {
-    const names = new Set(modelNames(model));
-    return [...this.entries.values()].some(account =>
-      [...account.models].some(name => names.has(name)));
+    return [...this.entries.values()].some(account => this.supportsModel(account, model));
+  }
+
+  supportsModel(entry, model) {
+    return modelNames(model).some(name => entry.models.has(name));
   }
 
   markSyncFailed() {
@@ -184,8 +298,11 @@ export class Pool {
   healthy() { return this.lastSync > 0 && this.now() - this.lastSync < 45000; }
   delay(key) { return Math.max(0, (this.pauses.get(key) || 0) - this.now()); }
   pause(key, ms) {
-    this.pauses.set(key, this.now() + Math.max(ms, this.delay(key)));
-    this.save(this.persist());
+    if (!Number.isFinite(ms) || ms < 0) return;
+    this.pauses.set(key, this.now() + Math.min(MAX_RETRY_MS, Math.max(ms, this.delay(key))));
+    const metric = this.metrics.get(key);
+    if (metric && ms > 0) metric.rejoining = true;
+    this.scheduleSave(true);
   }
   markOff(id, reason = 'off') {
     const account = this.entries.get(id);
@@ -193,6 +310,14 @@ export class Pool {
     account.enabled = false;
     account.reason = reason;
     this.drain();
+  }
+  clearOff(id, reason = 'off') {
+    const account = this.entries.get(id);
+    if (!account || (reason && account.reason !== reason)) return false;
+    account.enabled = true;
+    account.reason = '';
+    this.drain();
+    return true;
   }
 
   remember(key, id, ms) {
@@ -205,9 +330,22 @@ export class Pool {
     const x = this.sticky.get(key);
     return x && this.now() < x.until ? x.id : undefined;
   }
-  state(a, model='gpt-6.3-astra') {
-    if (this.isRested?.(a)) return 'off';
-    if (a.reason) return a.reason;
+  reserve(test) {
+    if (this.reservations.has(test.id) || this.metrics.get(test.id)?.active) return false;
+    this.reservations.set(test.id, test);
+    const metric = this.metrics.get(test.id);
+    if (metric) metric.rejoining = true;
+    return true;
+  }
+  unreserve(test) {
+    if (this.reservations.get(test.id) !== test) return;
+    this.reservations.delete(test.id);
+    this.drain();
+  }
+  state(a, model='gpt-6.3-astra', owner) {
+    if ((!owner?.audioVerify && this.isRested?.(a)) || this.disablePending.has(a.id) || this.disabledIds.has(a.id)) return 'off';
+    if (this.reservations.has(a.id) && this.reservations.get(a.id) !== owner) return 'busy';
+    if (a.reason && !(owner?.audioVerify && a.reason === 'audio_verify')) return a.reason;
     if (this.now() - a.readAt > QUOTA_AGE) return 'unknown';
     if (this.delay(a.id)) return 'cooling';
     if (this.metrics.get(a.id).active) return 'busy';
@@ -222,21 +360,25 @@ export class Pool {
   pick(job) {
     if (!this.healthy()) throw problem(503, 'pool_not_synced', 5);
     if (this.delay('all')) throw problem(503, 'upstream_backoff', Math.ceil(this.delay('all') / 1000));
-    const names = new Set(modelNames(job.model));
     const parent = this.lookup(job.previous);
     const preferred = parent || this.lookup(job.session);
     if (job.previous && !parent) throw problem(409,'response_owner_unknown');
-    const candidates = [...this.entries.values()].filter(a =>
-      [...a.models].some(name => names.has(name)) &&
-      a.id !== job.exclude &&
-      (!parent || a.id === parent));
-    if (!candidates.length) throw problem(503,parent?'response_owner_unavailable':'no_matching_account');
-    const allowed = candidates.filter(a => {
+    // Owner and replay constraints limit selection, never the baseline for a returning account.
+    const matches = [...this.entries.values()].filter(a => this.supportsModel(a, job.model));
+    const eligible = a => a.id !== job.exclude && (!parent || a.id === parent);
+    const schedulable = matches.filter(a => {
       const usage = quotaUsage(a);
-      return ['ready','busy'].includes(this.state(a,job.model)) &&
-        Number.isFinite(usage) && usage < (job.evaluation ? WARNING_LIMIT : SOFT_LIMIT);
+      const state = this.state(a,job.model);
+      if (!['ready','busy'].includes(state)) {
+        this.metrics.get(a.id).rejoining = true;
+        return false;
+      }
+      return Number.isFinite(usage) && usage < (job.evaluation ? WARNING_LIMIT : SOFT_LIMIT);
     });
+    const allowed = schedulable.filter(eligible);
     if (!allowed.length) {
+      const candidates = matches.filter(eligible);
+      if (!candidates.length) throw problem(503,parent?'response_owner_unavailable':'no_matching_account');
       const held=candidates.filter(a=>this.state(a,job.model)==='quarantined');
       if (held.length) throw problem(503,'model_identity_hold',Math.max(1,Math.ceil(Math.min(...held.map(a=>this.evidence(a.id,job.model).until-this.now()))/1000)));
       if (candidates.some(a => this.state(a,job.model) === 'unknown')) throw problem(503,'quota_read_unavailable',15);
@@ -245,16 +387,19 @@ export class Pool {
       throw problem(503, 'quota_protection_wait',
         retry.length ? Math.ceil(Math.min(...retry) / 1000) : 15);
     }
-    const free = allowed.filter(account => this.metrics.get(account.id).active === 0);
+    const free = allowed.filter(account => !this.reservations.has(account.id) && this.metrics.get(account.id).active === 0);
     if (!free.length && job.evaluation) throw problem(503,'evaluation_busy');
     if (!free.length) return;
     const affinity = free.find(account=>account.id===preferred);
-    const score = a => this.metrics.get(a.id).finish + a.used / 100;
+    this.alignClocks(schedulable.filter(a => !this.reservations.has(a.id)));
+    const score = a => {
+      const effectiveUsage = quotaUsage(a);
+      return this.metrics.get(a.id).finish + effectiveUsage / 100;
+    };
     const account = affinity || free.sort((a,b) => score(a) - score(b) ||
       this.metrics.get(a.id).last - this.metrics.get(b.id).last)[0];
     const m = this.metrics.get(account.id);
-    const floor = Math.min(...allowed.map(a => this.metrics.get(a.id).finish));
-    m.finish = Math.max(m.finish, floor) + 1 + account.used / 100;
+    m.finish = score(account) + 1;
     m.active++;
     m.assigned++;
     m.last = this.now();
@@ -289,7 +434,7 @@ export class Pool {
     Promise.resolve()
       .then(() => this.disableAccount(account, status))
       .then(() => {
-        this.disabledIds.add(account.id);
+        this.disabledIds.set(account.id, { disableSeq: this.syncSeq, observedOff: 0 });
         const current = this.entries.get(account.id);
         if (current) {
           current.enabled = false;
@@ -301,7 +446,10 @@ export class Pool {
         console.error('Magpie account disable failed', account.id.slice(0, 6), status,
           error?.code || error?.message || error);
       })
-      .finally(() => this.disablePending.delete(account.id));
+      .finally(() => {
+        this.disablePending.delete(account.id);
+        this.drain();
+      });
   }
   drain() {
     for (const w of [...this.waiting]) {
@@ -320,8 +468,9 @@ export class Pool {
     const ms = Math.max(0,this.now() - started);
     m.active--;
     const evidence=this.track(id,job,result,ms);
-    if (status >= 200 && status < 300 && !result.incomplete && !result.failed) {
+    if (successful(result)) {
       m.ok++;
+      m.lastSuccessfulAt = this.now();
       m.elapsed += ms;
       m.cache += cached;
       this.remember(job.session,id,5 * MIN);
@@ -342,9 +491,9 @@ export class Pool {
       } else if (status === 503 && retryMs) this.pause('all',retryMs);
       else if (status >= 500 || status === 401 || status === 403) this.pause(id, retryMs || 30000);
     }
-    if (!(status===429 || status===529 || status>=500 || status===401 || status===403)) this.save(this.persist());
-    this.history.unshift({time:this.now(), id:id.slice(0,6), status, ms, affinity, cached,
-      incomplete:Boolean(result.incomplete),evaluation:Boolean(job.evaluation),evidence,toolCount:job.toolCount ?? 0});
+    this.history.unshift({time:this.now(), id:id.slice(0,6), fullId:id, status, ms, affinity, cached,
+      incomplete:Boolean(result.incomplete), failed:Boolean(result.failed), observationError:Boolean(result.observationError),
+      evaluation:Boolean(job.evaluation),evidence,toolCount:job.toolCount ?? 0});
     this.history.length = Math.min(this.history.length,60);
     this.drain();
   }
@@ -358,9 +507,9 @@ export class Pool {
       accounts:[...this.entries.values()].map(a => {
         const m=this.metrics.get(a.id);
         const record=this.evidence(a.id,'gpt-6.3-astra');
-        return {id:a.id.slice(0,6), email:a.email || '', state:this.state(a), short:a.short, week:a.week, reset:a.reset,
+        return {id:a.id.slice(0,6), fullId:a.id, email:a.email || '', state:this.state(a), short:a.short, week:a.week, reset:a.reset,
           until:this.pauses.get(a.id) || 0, readAt:a.readAt, active:m.active, assigned:m.assigned,
-          ok:m.ok, errors:m.errors, cancelled:m.cancelled, cached:m.cache,
+          ok:m.ok, lastSuccessfulAt:m.lastSuccessfulAt, errors:m.errors, cancelled:m.cancelled, cached:m.cache,
           latency:m.ok ? Math.round(m.elapsed/m.ok) : null, sticky:m.sticky,
           quality:this.qualityState(a.id),
           qualityUntil:record?.until || 0, lastEvidence:record?.last || null,

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="relay-view" content="">
+<meta name="relay-read" content="">
 <title>Codex 中转 · 运行与评测</title>
 <style>
 :root{color-scheme:dark;--bg:#0a111c;--surface:#111d2c;--raised:#172739;--line:#23354a;--ink:#ebf2fc;--muted:#9eb2cb;--green:#64dfbf;--blue:#89baff;--gold:#ffca77;--red:#ff929b}
@@ -16,7 +17,7 @@
 #rest-panel{margin-bottom:14px}.rest-zone{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:11px;padding:13px}.rest-item{min-width:0;padding:14px;border:1px solid #5a3a4a;border-radius:12px;background:#1a1420}.rest-item .actions{display:flex;justify-content:flex-end;margin-top:10px}.rest-item button{font-size:12px}.rest-item small{display:block;margin-top:5px}.idline{display:flex;align-items:baseline;gap:6px;min-width:0;flex:1 1 auto;flex-wrap:nowrap;overflow:hidden}.idline code{flex:0 0 auto}.email{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;line-height:1.3;color:var(--muted);font-family:Consolas,"Microsoft YaHei",monospace}.rest-head,.account-head{flex-wrap:nowrap;align-items:center}.rest-head>.pill{flex:0 0 auto;white-space:nowrap}.account-head>.row{flex:0 0 auto;justify-content:flex-end;flex-wrap:wrap}
 </style>
 <style>
-#luna-panel{margin-bottom:14px}.luna-drop{border:1px dashed #4f6d8a;border-radius:12px;padding:14px;margin:13px 13px 0;text-align:center;color:var(--muted);background:#0d1826;transition:border-color .2s,background .2s}.luna-drop.drag{border-color:var(--green);background:#12352f;color:var(--green)}.test-card{min-width:0;padding:14px;border:1px solid var(--line);border-radius:12px;background:#0d1826}.test-card small{display:block;margin-top:5px}.test-card[draggable="true"],.rest-item[draggable="true"]{cursor:grab}.test-result{margin-top:9px;padding-top:8px;border-top:1px solid var(--line);display:grid;gap:3px}.test-result strong{font-size:12px;color:var(--gold)}.test-card .actions{display:flex;justify-content:flex-end;gap:7px;margin-top:10px;flex-wrap:wrap}.rest-item .actions{gap:7px;flex-wrap:wrap}
+#luna-panel{margin-bottom:14px}.luna-drop{border:1px dashed #4f6d8a;border-radius:12px;padding:14px;margin:13px 13px 0;text-align:center;color:var(--muted);background:#0d1826;transition:border-color .2s,background .2s}.luna-drop.drag{border-color:var(--green);background:#12352f;color:var(--green)}.test-card{min-width:0;padding:14px;border:1px solid var(--line);border-radius:12px;background:#0d1826}.test-card small{display:block;margin-top:5px}.test-card[draggable="true"]{cursor:grab}.test-result{margin-top:9px;padding-top:8px;border-top:1px solid var(--line);display:grid;gap:3px}.test-result strong{font-size:12px;color:var(--gold)}.test-card .actions{display:flex;justify-content:flex-end;gap:7px;margin-top:10px;flex-wrap:wrap}.rest-item .actions{gap:7px;flex-wrap:wrap}
 </style>
 <style>
 :root{--bg:#070e19;--line:#26384c;--green:#55e4c2;--raised:#17283d;--muted:#a0b4cd;--edge:inset 0 1px 0 #ffffff0f}
@@ -82,6 +83,7 @@ main>section:not([hidden]){animation:panelEnter .26s ease-out}
 #fiber-stage[data-core=offline]{color:#ff7e86}
 #fiber-stage[data-core=idle]{color:#8a99b5}
 #fiber-stage svg{width:100%;height:auto;display:block;font-size:12px}
+.page-hidden *,.page-hidden *::before,.page-hidden *::after{animation-play-state:paused!important;transition:none!important}
 #fiber-stage text{fill:#a6b9d1}
 #fiber-stage .node-name{fill:#e5f2ff;font-size:14px;font-weight:650}
 #fiber-stage .port-id,#fiber-stage .node-count{font:600 14px Consolas,"Microsoft YaHei",monospace;fill:#deeeff}
@@ -180,11 +182,15 @@ main>section:not([hidden]){animation:panelEnter .26s ease-out}
   <div id="luna-drop" class="luna-drop" role="button" tabindex="0">把账号拖到这里开始测降智</div>
   <div id="luna-list" class="rest-zone"><div class="empty">正在加载…</div></div>
  </section>
- <section class="panel" id="rest-panel">
+<section class="panel" id="rest-panel">
   <div class="head"><div><h2>静置区</h2><small id="rest-count">正在读取静置账号</small></div><small id="rest-note" class="muted"></small></div>
   <div id="rest-confirm" class="notice" role="group" aria-label="确认强制移出" hidden style="margin:13px 13px 0"><div id="rest-confirm-text"></div><div class="row" style="margin-top:8px;justify-content:flex-end"><button id="rest-confirm-cancel" type="button">取消</button><button id="rest-confirm-accept" type="button" class="primary">确认强制移出</button></div></div>
   <div id="rest-list" class="rest-zone"><div class="empty">正在加载…</div></div>
  </section>
+<section class="panel" id="revoked-panel">
+ <div class="head"><div><h2>撤回重登池（5 小时冷却）</h2><small id="revoked-count">正在读取撤回重登账号</small></div><small id="revoked-note" class="muted"></small></div>
+ <div id="revoked-list" class="rest-zone"><div class="empty">正在加载…</div></div>
+</section>
  <div class="columns">
  <section class="panel"><div class="head"><div><h2>账号池</h2><small id="pool-count">正在读取账号</small></div>
  <div class="row"><select id="filter" aria-label="筛选账号"><option value="enabled">已启用</option><option value="all">全部账号</option><option value="ready">空闲可用</option><option value="busy">处理中</option><option value="attention">需关注</option><option value="protected">额度保护</option><option value="hold">质量复核</option><option value="luna">Luna 降智</option><option value="off">已停用</option></select></div></div>
@@ -221,12 +227,13 @@ main>section:not([hidden]){animation:panelEnter .26s ease-out}
 'use strict';
 const $=id=>document.getElementById(id);
 const token=document.querySelector('meta[name=relay-view]').content;
+const readToken=document.querySelector('meta[name=relay-read]')?.content||token;
 const routeName={relay:'中转',magpie:'Magpie 原生',archive:'旧号池'};
-const labels={ready:'空闲可用',off:'已停用',busy:'处理中',quota:'额度已满',protected:'85% 保护',hard_protected:'95% 保护',cooling:'冷却中',unknown:'额度未知',login:'需重新登录',paused:'上游退避',quarantined:'模型复核'};
+const labels={ready:'空闲可用',off:'已停用',busy:'处理中',quota:'额度已满',protected:'85% 保护',hard_protected:'95% 保护',cooling:'冷却中',unknown:'额度未知',login:'需重新登录',paused:'上游退避',quarantined:'模型复核',audio_verify:'音频报错复核中'};
 const identities={match:'字段一致',version:'同系列版本',unknown:'缺少模型字段',conflict:'字段冲突',mismatch:'模型名不符'};
 const qualities={unobserved:'尚无样本',consistent:'字段一致',unknown:'缺少模型字段',review:'待复核',quarantined:'暂停分配',recheck:'等待复查',stale:'样本已过期'};
-const reasons={tool_missing:'未调用工具',tool_choice:'工具选择或次数不符',tool_arguments:'工具参数不符',tool_text:'多余文字',incomplete:'输出不完整',transport:'请求异常',empty:'空响应',not_run:'未执行',graded:'未通过',timeout:'超时',wrong_answer:'未达标',response_limit:'响应过大',busy:'账号繁忙',no_capacity:'无低于 80% 的空闲账号',backoff:'上游退避',unavailable:'服务不可用'};
-const relayErrors={rest_proxy_isolated:'该账号仍被黑洞代理隔离，请先移出静置区再测',test_running:'已有测降智任务在运行，请等待完成',rest_not_ready:'静置时间未满 48 小时',rest_record_missing:'静置记录不存在或已清除',account_still_present:'该账号仍在 Magpie 中，请使用强制移出',fingerprint_busy:'指纹插件正在运行其他任务，请稍后再试',fingerprint_unavailable:'指纹插件不可用，请确认模型指纹插件已启用',fingerprint_request_failed:'指纹任务创建失败',account_not_found:'账号不存在或尚未同步',missing_account_user:'账号缺少 Magpie 用户标识'};
+const reasons={tool_missing:'未调用工具',tool_choice:'工具选择或次数不符',tool_arguments:'工具参数不符',tool_text:'多余文字',incomplete:'输出不完整',transport:'请求异常',empty:'空响应',not_run:'未执行',graded:'未通过',timeout:'超时',wrong_answer:'未达标',response_limit:'响应过大',busy:'账号繁忙',test_running:'测降智任务进行中',no_capacity:'无低于 80% 的空闲账号',backoff:'上游退避',unavailable:'服务不可用'};
+const relayErrors={rest_proxy_isolated:'该账号仍被黑洞代理隔离，请先移出静置区再测',audio_verify_hold:'音频报错复核中，请等待真实测试完成',test_running:'已有测降智任务在运行，请等待完成',rest_not_ready:'静置时间未满冷却时间',rest_record_missing:'静置记录不存在或已清除',account_still_present:'该账号仍在 Magpie 中，请使用强制移出',fingerprint_busy:'指纹插件正在运行其他任务，请稍后再试',fingerprint_unavailable:'指纹插件不可用，请确认模型指纹插件已启用',fingerprint_request_failed:'指纹任务创建失败',account_not_found:'账号不存在或尚未同步',missing_account_user:'账号缺少 Magpie 用户标识'};
 const escapeText=value=>String(value??'—').replace(/[<>&"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const num=v=>Number.isFinite(v)?v.toLocaleString('zh-CN'):'—';
 const fmt=(t,date=false)=> t ? new Date(t).toLocaleString('zh-CN',{...(date?{month:'2-digit',day:'2-digit'}:{}),hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}):'—';
@@ -236,8 +243,10 @@ const table=(head,rows)=>rows.length?'<table><thead><tr>'+head.map(x=>'<th>'+esc
 const card=(name,value,detail,ratio)=>'<article class="metric"><small>'+escapeText(name)+'</small><strong>'+escapeText(value)+'</strong><span class="hint">'+escapeText(detail)+'</span>'+(ratio===undefined?'':'<svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="20"/><circle class="fill" cx="24" cy="24" r="20" pathLength="100" stroke-dasharray="'+Math.round(Math.min(1,Math.max(0,ratio))*100)+' 100"/></svg>')+'</article>';
 const pct=(x,total)=>total?(100*x/total).toFixed(1)+'%':'—';
 const sum=(rows,k)=>rows.reduce((a,b)=>a+(Number(b[k])||0),0);
-let latest=null,report=null,polling=false,timer,tab='live',lastHistory='',lastReports='',lastSummary='',lastTrend='',selected='',finishedOnce=false,pending=false;
+ let latest=null,report=null,polling=false,timer,tab='live',lastHistory='',lastReports='',lastSummary='',lastTrend='',selected='',finishedOnce=false,pending=false;
+ const successfulResponse=e=>!e?.incomplete&&!e?.failed&&!e?.observationError&&e?.status>=200&&e?.status<300;
 function motion(nodes,params){
+ if(document.hidden)return;
  const anime=window.anime||window.animejs;
  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || !anime?.animate) return;
  try {anime.animate(nodes,params)} catch {}
@@ -284,7 +293,14 @@ function fiberTopology(s){
  }
  for(const e of s.history||[]){
   const age=s.now-e.time;
-  if(!e.incomplete && e.status>=200 && e.status<300 && age>=0 && age<15000)recent.add(e.id);
+   if(successfulResponse(e) && age>=0 && age<15000)recent.add(e.id);
+ }
+ // A per-account timestamp (including zero) supersedes the legacy 20-event history.
+ for(const a of s.accounts){
+  if(!Number.isFinite(a.lastSuccessfulAt))continue;
+  const age=s.now-a.lastSuccessfulAt;
+  if(a.lastSuccessfulAt>0 && age>=0 && age<15000)recent.add(a.id);
+  else recent.delete(a.id);
  }
  const candidates=s.accounts.filter(a=>a.state!=='off' && !a.lunaMarked && !a.restSince && !isolated.has(a.id));
  const eligible=a=>a.state==='ready'||a.state==='busy';
@@ -410,6 +426,7 @@ function fiberDiagram(s,{lanes,restCount},width){
 }
 
 function renderFiber(s){
+ if(document.hidden)return;
  const stage=$('fiber-stage');
  const data=fiberTopology(s),{lanes,more,restCount}=data;
  const fast=lanes.filter(a=>a.mode==='fast').length;
@@ -440,13 +457,26 @@ function updateFiber(){
 }
 if(typeof ResizeObserver==='function'){
  new ResizeObserver(()=>{
+  if(document.hidden)return;
   const width=$('fiber-stage').clientWidth;
   if(width && Math.max(292,width)!==fiberWidth)updateFiber();
  }).observe($('fiber-stage'));
 }
 
+let startingTest=false,togglingAuto=false;
+function fingerprintBusy(s){
+ return startingTest||!!s.autoTest?.running||(s.tests||[]).some(t=>t.state==='running'||t.state==='queued');
+}
+function evaluationBusy(s){
+ return pending||!!s.evaluating||(tab==='reports'&&!!(report?.running||report?.lockAt));
+}
+function canTest(a,blocked){
+  return !!a&&!fiberDisconnected&&!blocked&&a.state==='ready'&&!a.active&&!a.lunaMarked&&!a.restSince&&!busyRestIds.has(a.id);
+}
+const accountCards=new Map();
 function drawAccounts(s){
  const warning=s.warningLimit??80,soft=s.softLimit??85;
+  const blocked=fiberDisconnected||fingerprintBusy(s)||evaluationBusy(s);
  const mode=$('filter').value,container=$('pool'),active=s.accounts.filter(a=>a.state!=='off');
  const filtered=s.accounts.filter(a=>{
   if(mode==='enabled')return a.state!=='off';
@@ -459,22 +489,43 @@ function drawAccounts(s){
  });
  setText($('pool-count'),active.length+' 个启用 · '+(s.accounts.length-active.length)+' 个停用 · 显示 '+filtered.length+' 个');
  const visible=new Set(filtered.map(a=>a.id));
- for (const child of [...container.children]) if(!visible.has(child.dataset.id))child.remove();
- if(!filtered.length){container.innerHTML='<div class="empty">当前筛选下没有账号</div>';return;}
+ if(filtered.length && !accountCards.size){
+  for(const child of Array.from(container.children)){
+   if(child.dataset.id)accountCards.set(child.dataset.id,child);
+   else child.remove();
+  }
+ }
+ for(const [id,item] of accountCards){
+  if(!visible.has(id)){item.remove();accountCards.delete(id)}
+ }
+ if(!filtered.length){
+  const message='当前筛选下没有账号';
+  if(container.firstElementChild?.textContent!==message)container.innerHTML='<div class="empty">'+message+'</div>';
+  return;
+ }
+ let cursor=container.firstElementChild;
  for(const a of filtered){
-  let item=[...container.children].find(el=>el.dataset.id===a.id);
+  let item=accountCards.get(a.id);
   if(!item && typeof document.createElement!=='function')continue;
-  if(!item){item=document.createElement('article');item.dataset.id=a.id;container.appendChild(item)}
-   const key=JSON.stringify([fiberColors.get(a.id),a.state,a.email,a.short,a.week,a.assigned,a.ok,a.errors,a.cancelled,a.sticky,a.latency,a.quality,a.qualityUntil,a.qualitySamples,a.missing,a.lastEvidence,a.until,a.reset,a.modelMismatch,a.conflicts,a.lunaMarked,a.restSince,a.restCanRelease]);
-  if(item.dataset.stamp!==key){
+  if(!item){
+   item=document.createElement('article');
+   item.dataset.id=a.id;
+   accountCards.set(a.id,item);
+   container.insertBefore(item,cursor);
+  }else if(cursor && item!==cursor)container.insertBefore(item,cursor);
+  cursor=item.nextElementSibling;
+  const until=a.state==='quota'?a.reset:a.state==='quarantined'?a.qualityUntil:a.state==='cooling'?a.until:0;
+  const canDrag=canTest(a,blocked);
+  const key=JSON.stringify([canDrag,fiberColors.get(a.id),warning,soft,a.state,a.email,a.short,a.week,a.assigned,a.ok,a.errors,a.cancelled,a.sticky,a.latency,a.quality,a.qualitySamples,a.missing,a.lastEvidence,until>s.now?until:0,a.modelMismatch,a.conflicts,a.effortMismatches,a.lunaMarked,a.restSince,a.audioVerifyPending]);
+  const changed=item.dataset.stamp!==key;
+  if(changed){
    const open=item.querySelector('details')?.open,focus=item.querySelector('summary')===document.activeElement;
    item.dataset.stamp=key;
    item.style?.setProperty?.('--fiber-color',fiberColors.get(a.id)||'');
    item.className='account '+(Object.hasOwn(labels,a.state)?a.state:'unknown');
    const stateKind=['busy','ready'].includes(a.state)?a.state:a.state==='off'?'':['login','quarantined'].includes(a.state)?'bad':'warn';
    const qualityKind=a.quality==='consistent'?'good':a.quality==='quarantined'?'bad':['review','recheck'].includes(a.quality)?'warn':'';
-   const until=a.state==='quota'?a.reset:a.state==='quarantined'?a.qualityUntil:a.state==='cooling'?a.until:0;
-    item.innerHTML='<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div><div class="row">'+(a.lunaMarked?pill('Luna 降智','bad'):'')+(a.restSince?pill('静置中','warn'):'')+(quotaWarning(a,warning,soft)?pill('预警','warn'):'')+pill(labels[a.state]||'待确认',stateKind)+'</div></div>'+
+   item.innerHTML='<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div><div class="row">'+(a.audioVerifyPending?pill('音频报错复核中','warn'):'')+(a.lunaMarked?pill('Luna 降智','bad'):'')+(a.restSince?pill('静置中','warn'):'')+(quotaWarning(a,warning,soft)?pill('预警','warn'):'')+pill(labels[a.state]||'待确认',stateKind)+'</div></div>'+
    bar('5 小时',a.short,'',warning,soft,a.short===null&&Number.isFinite(a.week)?'无此窗':'—')+bar('7 天',a.week,'week',90,100)+
    '<div class="numbers">'+[['分配',a.assigned],['成功 / 失败',a.ok+' / '+a.errors],['复用',a.sticky],['均耗时',duration(a.latency)]].map(([k,v])=>'<span>'+k+'<b>'+escapeText(v)+'</b></span>').join('')+'</div>'+
    '<div class="row quality">'+pill(qualities[a.quality]||'待更新',qualityKind)+'<small>有效 '+num(a.qualitySamples)+' · 缺失 '+num(a.missing)+' · 错配 '+num(a.modelMismatch)+'</small></div>'+
@@ -483,11 +534,15 @@ function drawAccounts(s){
    item.querySelector('.detail').textContent=details(a.lastEvidence)+'\n字段冲突 '+num(a.conflicts)+' · 档位不同 '+num(a.effortMismatches)+' · 已取消 '+num(a.cancelled)+'\n上次观测 '+fmt(a.lastEvidence?.time,true);
    if(focus)item.querySelector('summary').focus({preventScroll:true});
   }
-  const canDrag=!a.lunaMarked&&!a.restSince;
-  item.draggable=canDrag;
-  if(canDrag){item.dataset.account=a.id;item.ondragstart=e=>{e.dataTransfer.setData('text/plain',a.id);e.dataTransfer.effectAllowed='copy';};}
-  else{item.removeAttribute('data-account');item.ondragstart=null;}
-  setText(item.querySelector('.read'),'额度读取 '+clock(a.readAt));
+  if(item.draggable!==canDrag){
+   item.draggable=canDrag;
+   if(canDrag){item.dataset.account=a.id;item.ondragstart=e=>{e.dataTransfer.setData('text/plain',item.dataset.id);e.dataTransfer.effectAllowed='copy';};}
+   else{item.removeAttribute('data-account');item.ondragstart=null;}
+  }
+  if(changed || item.dataset.readAt!==String(a.readAt)){
+   item.dataset.readAt=String(a.readAt);
+   setText(item.querySelector('.read'),'额度读取 '+clock(a.readAt));
+  }
  }
 }
 function activity(s){
@@ -496,7 +551,7 @@ function activity(s){
  lastHistory=key;setText($('activity-count'),String(list.length));
  const open=new Set([...$('recent').querySelectorAll('details[open]')].map(el=>el.dataset.event));
  $('recent').innerHTML=list.map(e=>{
-  const bad=e.incomplete||e.status<200||e.status>=300,st=e.incomplete?'不完整':e.status;
+  const bad=!successfulResponse(e),st=e.observationError?'observation_error':e.incomplete?'incomplete':e.failed?'failed':e.status;
   const id=String(Number(e.time))+'-'+escapeText(e.id);
   const color=fiberColors.get(e.id);
   return '<article class="event'+(bad?' error':'')+'"'+(color?' style="--fiber-color:'+color+'"':'')+'><div class="row between"><time>'+clock(e.time)+'</time><code>'+escapeText(e.id)+'</code>'+pill(st,bad?'bad':'good')+'<small>'+duration(e.ms)+'</small></div>'+
@@ -508,7 +563,7 @@ function routingSummary(s){
  const ids=rows=>rows.map(a=>a.id).join('、')||'无';
  const busy=s.accounts.filter(a=>a.active>0);
  const ready=s.accounts.filter(a=>a.state==='ready');
- const last=(s.history||[]).find(e=>!e.incomplete&&e.status>=200&&e.status<300);
+  const last=(s.history||[]).find(successfulResponse);
  const waiting=s.accounts.filter(a=>['quota','protected','hard_protected'].includes(a.state));
  setText($('routing-now'),s.healthy?
   '中转处理中 '+ids(busy)+'　·　空闲可用 '+ids(ready)+'　·　最近完成 '+(last?last.id+' '+clock(last.time):'暂无记录'):
@@ -553,7 +608,7 @@ async function operationFailed(note,prefix,error){
   setText($(note),prefix+(error.message||'请稍后重试'));
 }
 async function restAction(id,action){
-  if(busyRestIds.has(id))return;
+  if(fiberDisconnected||busyRestIds.has(id))return;
   busyRestIds.add(id);
   const force=action==='force',remove=action==='remove';
   try{
@@ -591,8 +646,9 @@ $('rest-confirm-accept').onclick=async()=>{
   if(id)await restAction(id,'force');
 };
 function latestTest(tests,id){
- const key=String(id||''),short=key.slice(0,6);
- return (tests||[]).find(t=>t.id===key||String(t.id).startsWith(key)||String(t.id).slice(0,6)===short);
+ const key=String(id||'');
+ const matches=(tests||[]).filter(t=>t.id===key||(key.length===6&&String(t.id).startsWith(key)));
+ return new Set(matches.map(t=>t.id)).size===1 ? matches[0] : undefined;
 }
  function testResultHtml(t){
  if(!t)return '';
@@ -600,43 +656,51 @@ function latestTest(tests,id){
  const state=stateLabels[t.state]||t.state;
  const verdict=t.roundVerdict;
  const cont=t.continuation;
- const headline=verdict?.winner?verdict.winner:(t.prediction||'待判定');
- const kind=headline==='gpt-5.6-luna'?'bad':t.state==='running'?'blue':t.state==='completed'?'good':'warn';
+ const decided=verdict?.decided===true&&!!verdict.winner;
+ const headline=verdict?(decided?verdict.winner:'未判定'):(t.prediction||'待判定');
+ const kind=headline==='gpt-5.6-luna'?'bad':t.state==='running'?'blue':verdict&&!decided?'warn':t.state==='completed'?'good':'warn';
  const at=Date.parse(t.finishedAt||t.startedAt);
- const extra=cont?.pending?' · 续测 '+cont.attempt+'/'+cont.maxAttempts:(verdict?.validRuns?' · 综合 '+verdict.validRuns+' 次首位':'');
+ const extra=cont?.pending?'续测 '+cont.attempt+'/'+cont.maxAttempts:(decided&&verdict.validRuns?'综合 '+verdict.validRuns+' 次首位':'');
  return '<div class="test-result"><div class="row between"><strong>'+escapeText(headline)+'</strong>'+pill(state,kind)+'</div>'+
-  '<small>首位模型 '+escapeText(headline)+escapeText(extra)+' · 有效样本 '+escapeText(t.usedOutputs??'—')+' / '+escapeText(t.totalSamples??'—')+' · 截断 '+num(t.truncatedSamples)+'</small>'+
+  (verdict?'<small>本次首位 '+escapeText(t.prediction||'—')+'</small>':'')+
+  '<small>'+escapeText(extra)+(extra?' · ':'')+'有效样本 '+escapeText(t.usedOutputs??'—')+' / '+escapeText(t.totalSamples??'—')+' · 截断 '+num(t.truncatedSamples)+'</small>'+
   '<small>任务 '+escapeText(t.jobId||'—')+' · '+fmt(Number.isFinite(at)?at:0,true)+'</small>'+
   (t.error?'<small>错误 '+escapeText(t.error)+'</small>':'')+'</div>';
 }
 async function startLunaTest(id,button){
-  if(busyRestIds.has(id)||button?.disabled)return;
-  if(button){button.disabled=true;button.textContent='测试中…';}
+  if(!latest||button?.disabled||!canTest(latest.accounts.find(a=>a.id===id),fingerprintBusy(latest)||evaluationBusy(latest)))return;
+  startingTest=true;
   try{
-    await postOperation('./test/luna',{id},'x-confirm-test');
-    setText($('luna-note'),'已开始测降智，完成后自动显示结果。');
+    render(latest);
+    const data=await postOperation('./test/luna',{id},'x-confirm-test');
+    setText($('luna-note'),data.persistenceError?'已开始测降智，任务记录写入失败，账号仍保留。':'已开始测降智，完成后自动显示结果。');
     await refresh();
   }catch(error){
     await operationFailed('luna-note','启动失败：',error);
-    if(button){button.disabled=false;button.textContent='测降智';}
+  }finally{
+    startingTest=false;
+    if(!document.hidden&&latest)render(latest);
   }
 }
 async function toggleAutoTest(){
   const btn=$('auto-test-toggle');
-  if(!latest?.autoTest||btn.disabled)return;
+  if(fiberDisconnected||!btn.dataset.target||btn.disabled||togglingAuto)return;
+  const enabled=btn.dataset.target==='1';
+  togglingAuto=true;
   btn.disabled=true;
   try{
-    const data=await postOperation('./test/auto',{enabled:!latest.autoTest.enabled},'x-confirm-test');
+    const data=await postOperation('./test/auto',{enabled},'x-confirm-test');
     setText($('luna-note'),data.enabled?'自动测降智已开启（仅测 Magpie 启用且非静置可用号）。':'自动测降智已关闭。');
     await refresh();
   }catch(error){
     await operationFailed('luna-note','切换失败：',error);
   }finally{
-    btn.disabled=false;
+    togglingAuto=false;
+    btn.disabled=togglingAuto||fiberDisconnected;
   }
 }
 async function markRest(id){
-  if(busyRestIds.has(id))return;
+  if(fiberDisconnected||busyRestIds.has(id))return;
   busyRestIds.add(id);
   try{
     renderTests(latest);
@@ -659,61 +723,71 @@ function renderTests(s){
   setText($('auto-test-state'),'自动测降智：'+(at.enabled?'开启 · 每 '+mins+' 分钟':'关闭'));
   $('auto-test-state').className='pill '+(at.enabled?'good':'warn');
   setText($('auto-test-toggle'),at.enabled?'关闭自动':'开启自动');
-  $('auto-test-toggle').disabled=false;
+  $('auto-test-toggle').dataset.target=at.enabled?'0':'1';
+  $('auto-test-toggle').disabled=togglingAuto||fiberDisconnected;
  }
  const available=(s.accounts||[]).filter(a=>!a.lunaMarked&&!a.restSince);
- const anyRunning=tests.some(t=>t.state==='running');
+ const anyRunning=fingerprintBusy(s),evaluating=evaluationBusy(s);
  const restHours=s.restDurationMs?Math.round(s.restDurationMs/3600000):48;
  setText($('luna-count'),available.length?available.length+' 个未静置账号 · 自动仅测 Magpie 启用且可用号':'暂无未静置账号 · 静置满 '+restHours+' 小时后可移出再测');
- const key=JSON.stringify([available.map(a=>[a.id,a.email,a.state,a.lunaMarked,busyRestIds.has(a.id)]),tests.map(t=>[t.id,t.state,t.prediction,t.probability,t.usedOutputs,t.totalSamples,t.truncatedSamples,t.jobId,t.startedAt,t.finishedAt,t.error,t.continuation,t.roundVerdict])]);
+ const key=JSON.stringify([fiberDisconnected,anyRunning,evaluating,available.map(a=>[a.id,a.email,a.state,a.active,a.lunaMarked,busyRestIds.has(a.id)]),tests.map(t=>[t.id,t.state,t.prediction,t.probability,t.usedOutputs,t.totalSamples,t.truncatedSamples,t.jobId,t.startedAt,t.finishedAt,t.error,t.continuation,t.roundVerdict])]);
  if(box.dataset.key===key)return;box.dataset.key=key;
  if(!available.length){box.innerHTML='<div class="empty">暂无未静置账号，静置满 '+restHours+' 小时后可移出再测</div>';return;}
  box.innerHTML=available.map(a=>{
   const busy=busyRestIds.has(a.id),t=latestTest(tests,a.id),running=t?.state==='running';
+  const enabled=canTest(a,anyRunning||evaluating);
+  const action=running?'测试中…':t?.state==='queued'?'排队中':anyRunning?'等待当前测试':evaluating?'评测进行中':enabled?'测降智':'暂不可测';
   const stateKind=['busy','ready'].includes(a.state)?a.state:a.state==='off'?'':['login','quarantined'].includes(a.state)?'bad':'warn';
-  return '<article class="test-card" draggable="true" data-account="'+escapeText(a.id)+'">'+
+  return '<article class="test-card" draggable="'+enabled+'" data-account="'+escapeText(a.id)+'">'+
    '<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div>'+pill(labels[a.state]||'待确认',stateKind)+'</div>'+
-   '<div class="row quality">'+pill('随时可测','good')+'<small>非静置账号</small></div>'+
+   '<div class="row quality">'+pill(enabled?'可测试':action,enabled?'good':'warn')+'<small>非静置账号</small></div>'+
    testResultHtml(t)+
-   '<div class="actions"><button data-mark-rest="'+escapeText(a.id)+'"'+(busy?' disabled':'')+'>'+(busy?'处理中…':'标降智并静置')+'</button><button data-test="'+escapeText(a.id)+'"'+(busy||running||anyRunning?' disabled':'')+'>'+(running?'测试中…':anyRunning?'等待当前测试':'测降智')+'</button></div></article>';
+   '<div class="actions"><button data-mark-rest="'+escapeText(a.id)+'"'+(busy||fiberDisconnected?' disabled':'')+'>'+(busy?'处理中…':'标降智并静置')+'</button><button data-test="'+escapeText(a.id)+'"'+(!enabled||fiberDisconnected?' disabled':'')+'>'+action+'</button></div></article>';
  }).join('');
  for(const item of box.querySelectorAll('.test-card[draggable="true"]'))item.ondragstart=e=>{e.dataTransfer.setData('text/plain',item.dataset.account);e.dataTransfer.effectAllowed='copy';};
  for(const b of box.querySelectorAll('[data-test]'))b.onclick=()=>startLunaTest(b.dataset.test,b);
  for(const b of box.querySelectorAll('[data-mark-rest]'))b.onclick=()=>markRest(b.dataset.markRest);
 }
-function renderRest(s){
-  const list=s.rest||[],box=$('rest-list'),tests=s.tests||[];
-  const anyRunning=tests.some(t=>t.state==='running');
-  const hours=s.restDurationMs?Math.round(s.restDurationMs/3600000):48;
-  setText($('rest-count'),list.length?list.length+' 个账号在静置区 · 需满 '+hours+' 小时':'暂无静置账号');
+function renderRestBucket(list,box,tests,hours,kind){
   const rows=list.map(({remainingMs,...row})=>({...row,left:Math.ceil(remainingMs / 3600000)}));
-  const key=JSON.stringify([rows,hours,tests,[...busyRestIds].sort()]);if(box.dataset.key===key)return;box.dataset.key=key;
-  if(!list.length){box.innerHTML='<div class="empty">暂无静置账号</div>';return;}
+  const key=JSON.stringify([fiberDisconnected,kind,rows,hours,tests,[...busyRestIds].sort()]);
+  if(box.dataset.key===key)return;
+  box.dataset.key=key;
+  if(!list.length){box.innerHTML='<div class="empty">暂无'+(kind==='revoked'?'撤回重登':'静置')+'账号</div>';return;}
   box.innerHTML=rows.map(r=>{
-    const {left}=r,busy=busyRestIds.has(r.id);
+    const {left}=r,busy=busyRestIds.has(r.id),revoked=kind==='revoked';
     const prob=r.probability==null?'—':(100*Number(r.probability)).toFixed(2)+'%';
-    const autoProb=r.probability==null?'—':(100*Number(r.probability)).toFixed(2)+'%';
-    const t=latestTest(tests,r.id),testable=r.canRelease&&r.present!==false;
-    const status=r.present===false?'Magpie 中已不存在（离开满 '+hours+' 小时将自动清理，也可手动清除）':(r.on?(r.proxyIsolated?'Magpie 强制保留启用，中转已用黑洞代理阻断上游额度刷新':'Magpie 仍启用，黑洞代理待同步！'):(r.proxyIsolated?'已停用且黑洞代理已隔离，静置中':'已停用，静置中'));
-    const actionButton=(name,label,extra='')=>'<button data-'+name+'="'+escapeText(r.id)+'"'+extra+(busy?' disabled':'')+'>'+(busy?'处理中…':label)+'</button>';
+    const t=latestTest(tests,r.id);
+    const status=revoked
+      ?(r.canRelease?'已满 '+hours+' 小时 · 可在 Magpie 重新登录':'撤回重登冷却中 · '+(r.reason||'检测到服务商撤回或登录失效'))
+      :(r.present===false?'Magpie 中已不存在（离开满 '+hours+' 小时将自动清理，也可手动清除）':(r.on?(r.proxyIsolated?'Magpie 强制保留启用，中转已用黑洞代理阻断上游额度刷新':'Magpie 仍启用，黑洞代理待同步！'):(r.proxyIsolated?'已停用且黑洞代理已隔离，静置中':'已停用，静置中')));
+    const actionButton=(name,label,extra='')=>'<button data-'+name+'="'+escapeText(r.id)+'"'+extra+(busy||fiberDisconnected?' disabled':'')+'>'+(busy?'处理中…':label)+'</button>';
     const actions=r.present===false
       ?actionButton('remove-rest','清除记录')
-      :testable
-        ?'<button data-test="'+escapeText(r.id)+'"'+(busy||anyRunning?' disabled':'')+'>'+(t?.state==='running'?'测试中…':anyRunning?'等待当前测试':'测降智')+'</button>'+actionButton('release','移出静置区')
+      :r.canRelease
+        ?actionButton('release','移出并刷新')
         :actionButton('force-release','强制移出',' data-email="'+escapeText(r.email||'')+'" data-left="'+escapeText(left)+'"');
-    return '<article class="rest-item"'+(testable&&!busy?' draggable="true" data-account="'+escapeText(r.id)+'"':'')+'><div class="row between rest-head"><div class="idline"><code>'+escapeText(r.short||String(r.id).slice(0,6))+'</code>'+(r.email?'<span class="email" title="'+escapeText(r.email)+'">'+escapeText(r.email)+'</span>':'')+'</div>'+pill('Luna 降智','bad')+'</div>'+
-      '<div class="row quality">'+pill(r.canRelease?'可移出':'静置中',r.canRelease?'good':'warn')+'<small>有效 '+num(r.usedOutputs)+' · 概率 '+escapeText(prob)+'</small></div>'+
-      '<small>进入静置 '+fmt(Date.parse(r.restSince),true)+' · 剩余 '+(r.canRelease?'0 小时':left+' 小时')+'</small>'+
-      '<small>初始指纹 '+escapeText(r.prediction||'gpt-5.6-luna')+' · '+escapeText(autoProb)+' · 有效 '+num(r.usedOutputs)+' · 任务 '+escapeText(r.job||'—')+'</small>'+
-      '<small>'+escapeText(status)+'</small>'+
-      testResultHtml(t)+
+    return '<article class="rest-item"><div class="row between rest-head"><div class="idline"><code>'+escapeText(r.short||String(r.id).slice(0,6))+'</code>'+(r.email?'<span class="email" title="'+escapeText(r.email)+'">'+escapeText(r.email)+'</span>':'')+'</div>'+pill(revoked?'撤回重登':'Luna 降智',revoked?'warn':'bad')+'</div>'+
+      '<div class="row quality">'+pill(r.canRelease?'可移出':'冷却中',r.canRelease?'good':'warn')+'<small>剩余 '+(r.canRelease?'0 小时':left+' 小时')+'</small></div>'+
+      '<small>'+(revoked?'掉登时间 ':'进入静置 ')+fmt(Date.parse(r.restSince),true)+' · '+(r.canRelease?'已到期':'剩余 '+left+' 小时')+'</small>'+
+      '<small>'+(revoked?'原因 '+escapeText(r.reason||'登录失效'):'初始指纹 '+escapeText(r.prediction||'gpt-5.6-luna')+' · 有效 '+num(r.usedOutputs)+' · 任务 '+escapeText(r.job||'—'))+'</small>'+
+      '<small>'+escapeText(status)+(r.canRelease&&r.present!==false?'，可在 Magpie 重新登录后移出并刷新额度':'')+'</small>'+testResultHtml(t)+
       '<div class="actions">'+actions+'</div></article>';
   }).join('');
-  for(const item of box.querySelectorAll('.rest-item[draggable="true"]'))item.ondragstart=e=>{e.dataTransfer.setData('text/plain',item.dataset.account);e.dataTransfer.effectAllowed='copy';};
-  for(const b of box.querySelectorAll('[data-test]'))b.onclick=()=>startLunaTest(b.dataset.test,b);
   for(const b of box.querySelectorAll('[data-release]'))b.onclick=()=>restAction(b.dataset.release,'release');
   for(const b of box.querySelectorAll('[data-force-release]'))b.onclick=()=>askForceRelease(b.dataset.forceRelease,b.dataset.email,b.dataset.left);
   for(const b of box.querySelectorAll('[data-remove-rest]'))b.onclick=()=>restAction(b.dataset.removeRest,'remove');
+}
+function renderRest(s){
+  const list=s.rest||[],tests=s.tests||[];
+  const luna=list.filter(row=>row.kind!=='revoked'&&row.poolKind!=='revoked');
+  const revoked=list.filter(row=>row.kind==='revoked'||row.poolKind==='revoked');
+  const hours=s.restDurationMs?Math.round(s.restDurationMs/3600000):48;
+  const revokedHours=s.revokedRestDurationMs?Math.round(s.revokedRestDurationMs/3600000):5;
+  setText($('rest-count'),luna.length?luna.length+' 个账号在静置区 · 需满 '+hours+' 小时':'暂无静置账号');
+  setText($('revoked-count'),revoked.length?revoked.length+' 个账号在撤回重登池 · 冷却 '+revokedHours+' 小时':'暂无撤回重登账号');
+  renderRestBucket(luna,$('rest-list'),tests,hours,'luna');
+  renderRestBucket(revoked,$('revoked-list'),tests,revokedHours,'revoked');
 }
 function render(s){
  renderFiber(fiberDisconnected?{...s,healthy:false}:s);
@@ -757,32 +831,56 @@ function render(s){
  drawAccounts(s);activity(s);setText($('audio'),'音频直通 · 降智拦截 '+num(s.audioRejects||0)+' 次');
  if(!finishedOnce)motion(document.querySelectorAll('.metric,.account'),{translateY:[6,0],duration:330});
  finishedOnce=true;
- $('run').disabled=!s.healthy || !allowed || !!s.waiting || !!s.evaluating || pending || !!report?.lockAt || !!report?.running;
- $('run').textContent=(s.evaluating || report?.lockAt || report?.running || pending)?'评测进行中':(!allowed?'等待空闲额度':'运行评测');
- if(tab==='trends')trend();
+ const testing=fingerprintBusy(s),evaluating=evaluationBusy(s);
+  $('run').disabled=fiberDisconnected||!s.healthy || !allowed || !!s.waiting || evaluating || testing;
+ $('run').textContent=evaluating?'评测进行中':testing?'等待测降智结束':(!allowed?'等待空闲额度':'运行评测');
+  if(tab==='trends')trend();
+  if(fiberDisconnected){
+   setHealth('监控断开','bad');
+   setText($('note'),'无法读取本机状态，正在重连。上方时间为最后成功刷新。');
+   setText($('luna-note'),'监控断开，暂时禁用测降智与静置操作。');
+   setText($('rest-note'),'监控断开，暂时禁用静置操作。');
+   setText($('routing-now'),'监控断开，当前调度状态未知。');
+   setText($('routing-reset'),'');
+   $('run').disabled=true;
+  }
+}
+function trendValue(value){
+ if(typeof value!=='number'&&typeof value!=='string')return 0;
+ const n=Number(value);
+ return Number.isFinite(n)?Math.max(0,Math.min(Number.MAX_SAFE_INTEGER,Math.floor(n))):0;
 }
 function trend(){
  if(!latest)return;
- const current=Math.floor(latest.now/3600000),n=Number($('period').value);
+ const current=Math.floor(trendValue(latest.now)/3600000),n=Number($('period').value)===168?168:24;
  const key=JSON.stringify([n,current,latest.hours]);if(key===lastTrend)return;
  lastTrend=key;
- const buckets=Array.from({length:n},(_,i)=>({hour:current-n+1+i,...(latest.hours?.[current-n+1+i]||{})}));
+ const buckets=Array.from({length:n},(_,i)=>{
+  const hour=current-n+1+i,raw=latest.hours?.[hour],row={hour};
+  for(const name of ['calls','ok','failed','incomplete','cancelled','observed','mismatch','conflict','effort','ms']){
+   row[name]=trendValue(raw?.[name]);
+  }
+  return row;
+ });
  const groups=n===24?buckets:buckets.reduce((list,row,i)=>{
   const index=Math.floor(i/24);const bucket=list[index] ||= {hour:row.hour};
-  for (const name of ['calls','ok','failed','incomplete','cancelled'])bucket[name]=(bucket[name]||0)+(row[name]||0);
+  for(const name of ['calls','ok','failed','incomplete','cancelled'])bucket[name]=trendValue((bucket[name]||0)+row[name]);
   return list;
  },[]);
- const val=k=>sum(buckets,k),max=Math.max(1,...groups.map(b=>b.calls||0));
+ const val=k=>trendValue(sum(buckets,k)),max=Math.max(1,...groups.map(b=>b.calls));
+ const height=ratio=>escapeText('height:'+Math.min(100,Math.max(0,ratio))+'%');
  $('trendSummary').innerHTML=card('尝试次数',val('calls'),'含评测及失败尝试')+card('完成率',pct(val('ok'),val('calls')-val('cancelled')),'不计取消')+card('字段覆盖率',pct(val('observed'),val('ok')),'可读取模型名的完成响应')+card('平均耗时',val('ok')?duration(val('ms')/val('ok')):'—','仅完整响应');
  $('chart').innerHTML=groups.map(b=>{
   const count=b.calls||0;
   const info=fmt(b.hour*3600000,true)+' 起 · '+count+' 次 · 完成 '+(b.ok||0)+' · 失败 '+(b.failed||0)+' · 不完整 '+(b.incomplete||0)+' · 取消 '+(b.cancelled||0);
-  return '<div class="barcol" role="img" aria-label="'+info+'" title="'+info+'" style="height:'+(count?Math.max(5,100*count/max):2)+'%">'+
-    (count?'<i style="height:'+100*b.ok/count+'%"></i><i class="error" style="height:'+100*(b.failed+b.incomplete)/count+'%"></i><i class="cancel" style="height:'+100*b.cancelled/count+'%"></i>':'')+'</div>';
+  const label=escapeText(info);
+  return '<div class="barcol" role="img" aria-label="'+label+'" title="'+label+'" style="'+height(count?Math.max(5,100*count/max):2)+'">'+
+    (count?'<i style="'+height(100*b.ok/count)+'"></i><i class="error" style="'+height(100*(b.failed+b.incomplete)/count)+'"></i><i class="cancel" style="'+height(100*b.cancelled/count)+'"></i>':'')+'</div>';
  }).join('');
- $('axis').innerHTML='<span>'+fmt(groups[0].hour*3600000,true)+'</span><span>'+(n===24?'每柱 1 小时':'每柱 24 小时')+'</span><span>现在</span>';
+ $('axis').innerHTML='<span>'+escapeText(fmt(groups[0].hour*3600000,true))+'</span><span>'+(n===24?'每柱 1 小时':'每柱 24 小时')+'</span><span>现在</span>';
  setText($('coverage'),'含记录的小时数 '+buckets.filter(b=>b.calls).length+' / '+n+'　·　模型错配 '+val('mismatch')+'　·　字段冲突 '+val('conflict')+'　·　档位不符 '+val('effort')+'　·　未完整结束 '+val('incomplete')+'。空白时段可能尚未采集。');
 }
+const reportSlot=item=>/^[0-9a-f]{6}(?:[0-9a-f]{6})?$/.test(item.slot)?item.slot:null;
 function renderReport(){
  if(!report)return;
  const data=report.runs.find(r=>r.run===selected) || report.runs[0];
@@ -794,7 +892,7 @@ function renderReport(){
   $('export').disabled=false;
   const result=data.grade;
   $('score').innerHTML='<span class="score">'+(result.score===null?'—':result.score)+'</span> / 100　'+result.passed+' 项通过 · '+result.valid+' / '+result.total+' 项可评分';
-  const slots=[...new Set(data.results.map(item=>item.slot).filter(Boolean))];
+  const slots=[...new Set(data.results.map(reportSlot).filter(Boolean))];
   const previous=report.runs.find(r=>r.route===data.route && r.effort===data.effort && r.started<data.started && r.grade.score!==null);
   const delta=previous && result.score!==null ? result.score-previous.grade.score : null;
   setText($('verdict'),[slots.length>1?'混合样本 · '+slots.length+' 个匿名账号':slots.length?'本轮仅观察到 1 个匿名账号':'无匿名账号映射',
@@ -804,7 +902,7 @@ function renderReport(){
     const item=data.results.find(row=>row.id===task.id);
     const label=item.pass?'通过':(reasons[item.reason]||'未评分');
     return '<article class="task"><div class="row between"><h3>'+escapeText(task.title)+' · '+task.weight+' 分</h3>'+pill(label,item.pass===true?'good':item.pass===false?'bad':'warn')+'</div>'+
-    '<small>'+escapeText(item.slot||'无编号')+'　'+(item.status?'HTTP '+item.status:'—')+'　'+(item.ms?duration(item.ms):'—')+'</small><small>'+escapeText(item.model||'模型未回报')+' · '+escapeText(item.effort||'档位未回报')+'</small></article>';
+    '<small>'+escapeText(reportSlot(item)||'无编号')+'　'+(item.status?'HTTP '+item.status:'—')+'　'+(item.ms?duration(item.ms):'—')+'</small><small>'+escapeText(item.model||'模型未回报')+' · '+escapeText(item.effort||'档位未回报')+'</small></article>';
   }).join('');
  }
  $('runs').innerHTML=table(['开始时间','线路','请求档位','可评分','通过','得分'],report.runs.map(r=>[fmt(r.started,true),routeName[r.route],r.effort,r.grade.valid+' / '+r.grade.total,r.grade.passed,r.grade.score??'—']));
@@ -812,7 +910,7 @@ function renderReport(){
 }
 function api(name){
  const target=new URL('./'+name,location.href);
- if(token)target.searchParams.set('view',token);
+ if(readToken)target.searchParams.set('view',readToken);
  return target;
 }
 async function readReports(){
@@ -828,6 +926,17 @@ async function readReports(){
  if(selected)$('runSelect').value=selected;
  renderReport();
 }
+const reloadKey='magpie-relay:refresh-page';
+let pollDelay=2500;
+function reserveReload(){
+ // Sandbox storage may be blocked. Only reload if the next document can see the count.
+ try{
+  const count=Number(sessionStorage.getItem(reloadKey)||0);
+  if(!Number.isInteger(count)||count<0||count>=2)return false;
+  sessionStorage.setItem(reloadKey,String(count+1));
+  return sessionStorage.getItem(reloadKey)===String(count+1);
+ }catch{return false}
+}
 async function refresh(){
  // An operation finishing during a poll needs a snapshot taken after it finished.
  if(polling)await polling;
@@ -835,32 +944,44 @@ async function refresh(){
   clearTimeout(timer);
   polling=readStatus().finally(()=>{
    polling=null;
-   timer=setTimeout(refresh,document.hidden?12000:2500);
+   timer=setTimeout(refresh,document.hidden?Math.max(12000,pollDelay):pollDelay);
   });
  }
  return polling;
 }
 async function readStatus(){
- let connected=false;
+ let connected=false,needsRefresh=false;
  try{
   const response=await fetch(api('stats'),{cache:'no-store',signal:AbortSignal.timeout(4500)});
   if(response.status===403){
    const data=await response.json().catch(()=>({}));
    if(data.error==='refresh_page'){
-    setHealth('正在重连','warn');location.reload();return;
+    needsRefresh=true;
+    if(reserveReload()){
+     setHealth('正在重连','warn');location.reload();return;
+    }
    }
   }
   if(!response.ok)throw Error();
   const s=await response.json();
   if(s.service!=='magpie-relay'||!Array.isArray(s.accounts))throw Error();
-  latest=s;fiberDisconnected=false;render(s);connected=true;
+  // Normalize once so DOM keys, drag actions, history and test results share one identity.
+  for(const rows of [s.accounts,s.rest,s.tests,s.history]){
+   for(const row of rows||[])row.id=row.fullId||row.id;
+  }
+  latest=s;fiberDisconnected=false;
+  if(!document.hidden)render(s);
+  connected=true;
+  pollDelay=2500;
+  try{sessionStorage.removeItem(reloadKey)}catch{}
  }catch{
+   pollDelay=Math.min(30000,pollDelay*2);
    fiberDisconnected=true;updateFiber();
-   setHealth('监控断开','bad');setText($('note'),'无法读取本机状态，正在重连。上方时间为最后更新。');$('run').disabled=true;
+   setHealth('监控断开','bad');setText($('note'),needsRefresh?'页面凭据已失效，请手动刷新或重新打开看板。':'无法读取本机状态，正在重连。上方时间为最后更新。');$('run').disabled=true;
    setText($('routing-now'),'监控断开，当前调度状态未知。');setText($('routing-reset'),'');
  }
- if(tab==='reports'){
-  try{await readReports();if(connected)render(latest)}
+ if(tab==='reports'&&!document.hidden){
+  try{await readReports();if(connected&&!document.hidden)render(latest)}
   catch{setText($('evalStatus'),'报告暂不可读，稍后自动重试。');$('run').disabled=true;lastReports='';}
  }
 
@@ -883,7 +1004,7 @@ $('run').onclick=()=>{
 $('cancel').onclick=()=>{$('confirm').hidden=true;$('run').focus()};
 $('accept').onclick=async()=>{
  if(pending||$('run').disabled)return;
- pending=true;$('run').disabled=true;$('confirm').hidden=true;selected='';
+ pending=true;$('run').disabled=true;$('confirm').hidden=true;selected='';render(latest);
  try{
   const response=await fetch(new URL('./evaluation',location.href),{method:'POST',
     headers:token?{'content-type':'text/plain'}:{'x-confirm-evaluation':'run-six'},body:token||null,
@@ -905,7 +1026,17 @@ $('export').onclick=()=>{
  link.href=URL.createObjectURL(new Blob([output],{type:'application/json'}));
  link.download='relay-verification.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
 };
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+function syncVisibility(){
+ document.documentElement?.classList.toggle('page-hidden',document.hidden);
+ const svg=$('fiber-stage').querySelector?.('svg');
+ if(document.hidden)svg?.pauseAnimations?.();
+ else svg?.unpauseAnimations?.();
+}
+document.addEventListener('visibilitychange',()=>{
+ syncVisibility();
+ if(!document.hidden)return refresh();
+});
+syncVisibility();
 const lunaDrop=$('luna-drop');
 lunaDrop.addEventListener('dragover',e=>{e.preventDefault();lunaDrop.classList.add('drag');});
 lunaDrop.addEventListener('dragleave',()=>lunaDrop.classList.remove('drag'));

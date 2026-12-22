@@ -1,18 +1,5 @@
 (async () => {
-  const fallback = "http://127.0.0.1:43726/"
-  try { await magpie?.ready } catch {}
-  let service = ""
-  try {
-    service = typeof magpie?.service === "string" ? magpie.service : ""
-  } catch {}
-  try {
-    const options = await magpie?.options?.get?.()
-    const port = Number(options?.pagePort)
-    if (!service && Number.isInteger(port) && port > 0 && port < 65536) {
-      service = "http://127.0.0.1:" + port + "/"
-    }
-  } catch {}
-  const target = service || fallback
+  let target = "http://127.0.0.1:43726/"
   setTimeout(() => {
     const text = document.querySelector("p")
     if (text) {
@@ -26,5 +13,29 @@
       document.body.appendChild(btn)
     }
   }, 4000)
+
+  async function waitForBridge(value) {
+    let timer
+    try {
+      return await Promise.race([value, new Promise(resolve => { timer = setTimeout(resolve, 1500) })])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  try { await waitForBridge(magpie?.ready) } catch {}
+  let service
+  try { service = magpie?.service } catch {}
+  if (typeof service === "string" && service) {
+    target = service
+  } else {
+    try {
+      const options = await waitForBridge(magpie?.options?.get?.())
+      const port = Number(options?.pagePort)
+      if (Number.isInteger(port) && port > 0 && port < 65536) {
+        target = "http://127.0.0.1:" + port + "/"
+      }
+    } catch {}
+  }
   location.replace(target)
 })()

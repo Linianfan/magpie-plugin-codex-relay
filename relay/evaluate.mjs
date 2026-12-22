@@ -1,39 +1,77 @@
-import { writeFileSync, renameSync, unlinkSync, mkdirSync, openSync, closeSync } from 'node:fs';
+import { writeFileSync, renameSync, unlinkSync, mkdirSync, linkSync, statSync, rmSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { tasks, grade, version, toolVerdict } from './suite.mjs';
 import { assess, effortName } from './evidence.mjs';
-import { reports } from './reports.mjs';
-import { Monitor } from './protocol.mjs';
+import { reports, checkSlot, evaluationLock, invalidateReports, lockTimeout } from './reports.mjs';
+import { Monitor, isEventStream } from './protocol.mjs';
 import { RELAY_PORT, DATA_DIR } from './config.mjs';
 
-const folder=join(DATA_DIR,'reports');
 const routes={
   relay:[RELAY_PORT,'codex/gpt-6.3-astra'],
   magpie:[3425,'codex/gpt-6.3-astra']
 };
 const requestTimeout=105000;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const lock=join(folder,'evaluation.lock');
-const checkSlot=value=>/^[0-9a-f]{6}$/.test(value || '')?value:null;
 
-function storeReport(report) {
+function storeReport(folder, report) {
   const file=join(folder,report.run+'.json');
   const temp=`${file}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(report,null,2));
   renameSync(temp,file);
 }
 
-function takeLock() {
-  mkdirSync(folder,{recursive:true});
-  let handle;
-  try {handle=openSync(lock,'wx');}
-  catch(error) {
-    if (error.code!=='EEXIST') throw error;
-    throw new Error('已有评测锁。先查看 reports/evaluation.lock 内的时间与进程号，确认没有运行中的评测。');
+function takeLock(root, folder, startedAt) {
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, 'evaluation.lock');
+  const owner = { pid: process.pid, startedAt, updatedAt: startedAt, instanceId: randomUUID() };
+  const temp = file + '.' + owner.instanceId + '.tmp';
+  const busy = () => Object.assign(new Error('evaluation_running'), {status: 409, code: 'evaluation_running'});
+  const current = evaluationLock(root);
+  if (current) {
+    if (!current.stale) throw busy();
+    // Serialize recovery and recheck after claiming it. Another runner may already have replaced the lock.
+    const guard = file + '.recover';
+    try { mkdirSync(guard); }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (Date.now() - statSync(guard).mtimeMs < lockTimeout) throw busy();
+      rmdirSync(guard);
+      mkdirSync(guard);
+    }
+    try {
+      if (!evaluationLock(root)?.stale) throw busy();
+      unlinkSync(file);
+    } finally { rmdirSync(guard); }
   }
-  try {writeFileSync(handle,JSON.stringify({started:Date.now(),pid:process.pid}));}
-  finally {closeSync(handle);}
+  try {
+    writeFileSync(temp, JSON.stringify(owner), {flag: 'wx', mode: 0o600});
+    // Publish a complete file exclusively, without replacing a concurrent winner.
+    linkSync(temp, file);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw busy();
+    throw error;
+  } finally { rmSync(temp, {force: true}); }
+  invalidateReports();
+  const owns = () => evaluationLock(root)?.instanceId === owner.instanceId;
+  const timer = setInterval(() => {
+    try {
+      if (!owns()) return clearInterval(timer);
+      owner.updatedAt = Date.now();
+      writeFileSync(temp, JSON.stringify(owner), {mode: 0o600});
+      if (owns()) renameSync(temp, file);
+    } catch (error) { console.error('Evaluation heartbeat failed', error.code); }
+  }, 15000);
+  timer.unref();
+  return {
+    owns,
+    release() {
+      clearInterval(timer);
+      invalidateReports();
+      if (owns()) unlinkSync(file);
+      rmSync(temp, {force: true});
+    }
+  };
 }
 
 export function taskRequest(task,model,effort) {
@@ -44,7 +82,7 @@ export function taskRequest(task,model,effort) {
 
 export async function evaluateResponse(response,task,job) {
   const slot=checkSlot(response.headers.get('x-relay-slot'));
-  const stream=response.headers.get('content-type')?.includes('text/event-stream') || false;
+  const stream=isEventStream(response.headers.get('content-type'));
   const monitor=new Monitor(response.status,Object.fromEntries(response.headers),stream);
   let text='', finalText='', finalCalls=[], completed=false, bytes=0;
   const emitted=[];
@@ -69,6 +107,7 @@ export async function evaluateResponse(response,task,job) {
   const result=monitor.finish();
   const evidence=assess(job.model,job.reasoning.effort,result.quality);
   const data={status:result.status,slot,evidence,cached:result.cached ?? null};
+  if (result.observationError) return {...data,pass:null,reason:'incomplete'};
   if (result.status!==200 || result.failed || !completed || result.incomplete) {
     return {...data,pass:null,reason:result.incomplete?'incomplete':'transport'};
   }
@@ -79,12 +118,29 @@ export async function evaluateResponse(response,task,job) {
   return {...data,pass,reason:pass?'graded':task.tools?toolVerdict(answer,calls):'wrong_answer'};
 }
 
+async function readRelayStatus() {
+  const response=await fetch(`http://127.0.0.1:${RELAY_PORT}/stats`,{redirect:'error',signal:AbortSignal.timeout(4000)});
+  if (!response.ok) throw new Error('unavailable');
+  return response.json();
+}
+
+async function fingerprintHold(route) {
+  try {
+    const info = await readRelayStatus();
+    if (info.autoTest?.running) return 'test_running';
+    if (route === 'relay' && (!info.healthy || info.service !== 'magpie-relay')) return 'unavailable';
+    return '';
+  } catch (error) {
+    // Direct Magpie evaluations also work without a local Relay.
+    return route === 'magpie' && error.cause?.code === 'ECONNREFUSED' ? '' : 'unavailable';
+  }
+}
+
 async function waitForCapacity() {
   const usage = item => item.short ?? item.week ?? 100;
   for (let attempt=0;attempt<18;attempt++) {
-    const response=await fetch(`http://127.0.0.1:${RELAY_PORT}/stats`,{redirect:'error',signal:AbortSignal.timeout(4000)});
-    if (!response.ok) return 'unavailable';
-    const info=await response.json();
+    const info=await readRelayStatus();
+    if (info.autoTest?.running) return 'test_running';
     if (!info.healthy || info.service!=='magpie-relay') return 'unavailable';
     if (info.backoff) return 'backoff';
     if (!info.waiting && info.accounts.some(item=>item.state==='ready' && usage(item)<80)) return '';
@@ -94,19 +150,30 @@ async function waitForCapacity() {
   return 'busy';
 }
 
-export async function runSuite(route='relay',effort='high',progress=()=>{}) {
+export async function runSuite(...args) {
+  return startSuite(...args);
+}
+
+// Acquire synchronously so a competing HTTP request receives 409 before acceptance.
+export function startSuite(route='relay', effort='high', progress=()=>{}, root=DATA_DIR) {
   if (!Object.hasOwn(routes,route) || !['low','medium','high','xhigh','max'].includes(effortName(effort))) throw new Error('invalid evaluation settings');
   const [port,model]=routes[route];
   const started=Date.now();
   const report={run:started+'-'+randomUUID().slice(0,8),version,route,model,effort,started,finished:null,results:[],grade:grade([])};
-  takeLock();
+  const folder = join(root, 'reports');
+  const lock = takeLock(root, folder, started);
+  return runLocked(report, folder, lock, port, progress);
+}
+
+async function runLocked(report, folder, lock, port, progress) {
+  const {route, model, effort} = report;
   try {
-    storeReport(report);
+    storeReport(folder, report);
+    let hold = await fingerprintHold(route);
     for (const task of tasks) {
-      if (route==='relay') {
-        const hold=await waitForCapacity().catch(()=> 'unavailable');
-        if (hold) {report.stopped=hold;break;}
-      }
+      hold ||= route === 'relay' ? await waitForCapacity().catch(() => 'unavailable') : await fingerprintHold(route);
+      if (hold) { report.stopped = hold; break; }
+      if (!lock.owns()) { report.stopped='lock_lost'; break; }
       const begin=Date.now();
       const request=taskRequest(task,model,effort);
       let result;
@@ -124,14 +191,14 @@ export async function runSuite(route='relay',effort='high',progress=()=>{}) {
       const row={id:task.id,title:task.title,weight:task.weight,...result,ms:Date.now()-begin};
       report.results.push(row);
       report.grade=grade(report.results);
-      storeReport(report);
+      storeReport(folder, report);
       progress(row);
       if (result.pass===null && ![200,400,422].includes(result.status)) {report.stopped=result.reason;break;}
     }
     report.finished=Date.now();
-    storeReport(report);
+    storeReport(folder, report);
     return report;
-  } finally {unlinkSync(lock);}
+  } finally {lock.release();}
 }
 
 if (import.meta.main) {
