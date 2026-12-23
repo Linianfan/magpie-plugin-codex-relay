@@ -156,7 +156,11 @@ export class RestRegistry {
       for (const [key, value] of Object.entries(data.cleared || {})) {
         const userKey = normalize(key);
         if (!userKey || !value || typeof value !== 'object' || Array.isArray(value)) throw new SyntaxError('invalid_cleared');
-        cleared.set(userKey, { at: value.at || null, job: value.job || null });
+        cleared.set(userKey, {
+          at: value.at || null,
+          job: value.job || null,
+          ...(value.pendingRelogin === true ? { pendingRelogin: true } : {})
+        });
       }
       this.loadState = 'valid';
     } catch (error) {
@@ -231,6 +235,25 @@ export class RestRegistry {
     return false;
   }
 
+  isPendingRelogin(user) {
+    for (const key of this.clearedKeys(user)) {
+      if (this.cleared.get(key)?.pendingRelogin === true) return true;
+    }
+    return false;
+  }
+
+  clearPendingRelogin(user) {
+    let changed = false;
+    for (const key of this.clearedKeys(user)) {
+      const entry = this.cleared.get(key);
+      if (entry?.pendingRelogin === true) {
+        this.cleared.set(key, { at: entry.at || null, job: entry.job || null });
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   scanLatest() {
     return this.scanJobs().latest;
   }
@@ -283,8 +306,9 @@ export class RestRegistry {
   pruneCleared(now, earliestCreatedAt) {
     const cutoff = Math.min(now - clearedRetentionMs, earliestCreatedAt);
     let changed = false;
-    for (const [key, { at }] of this.cleared) {
-      if (typeof at === 'string' && Date.parse(at) < cutoff) {
+    for (const [key, entry] of this.cleared) {
+      if (entry?.pendingRelogin === true) continue;
+      if (typeof entry?.at === 'string' && Date.parse(entry.at) < cutoff) {
         this.cleared.delete(key);
         changed = true;
       }
@@ -292,7 +316,7 @@ export class RestRegistry {
     return changed;
   }
 
-  enforce(accounts, now = this.now(), {scan = true, identities = restIdentities(accounts), revokedUsers = new Map()} = {}) {
+  enforce(accounts, now = this.now(), {scan = true, identities = restIdentities(accounts), revokedUsers = new Map(), recoveredUsers = new Set()} = {}) {
     if (this.lastLoadError) return { changed: false, forcedOff: [], byId: new Map(), expiredReleased: [], prunedMissing: [] };
     const previous = this.snapshot();
     // Unlike mark/remove, enforcement can migrate and edit existing rows in place.
@@ -334,21 +358,25 @@ export class RestRegistry {
       }
       const revokedReason = revokedUsers instanceof Map ? revokedUsers.get(user) : revokedUsers.has?.(user) ? 'login_revoked' : null;
       if (revokedReason && !record) {
-        record = {
-          id,
-          user: account.user,
-          emailKey,
-          kind: 'revoked',
-          restSince: new Date(now).toISOString(),
-          markedAt: new Date(now).toISOString(),
-          prediction: 'login-revoked',
-          usedOutputs: null,
-          probability: null,
-          job: null,
-          reason: typeof revokedReason === 'string' ? revokedReason : 'login_revoked'
-        };
-        this.records.set(id, record);
-        changed = true;
+        if (!this.isPendingRelogin(user)) {
+          record = {
+            id,
+            user: account.user,
+            emailKey,
+            kind: 'revoked',
+            restSince: new Date(now).toISOString(),
+            markedAt: new Date(now).toISOString(),
+            prediction: 'login-revoked',
+            usedOutputs: null,
+            probability: null,
+            job: null,
+            reason: typeof revokedReason === 'string' ? revokedReason : 'login_revoked'
+          };
+          this.records.set(id, record);
+          changed = true;
+        }
+      } else if (scan && !revokedReason && account.lapsed !== true && recoveredUsers.has(user) && this.isPendingRelogin(user)) {
+        if (this.clearPendingRelogin(user)) changed = true;
       }
       if (!record) continue;
       if (!REST_KINDS.has(record.kind)) {
@@ -423,7 +451,11 @@ export class RestRegistry {
     const previous = this.snapshot();
     this.records.delete(record.id);
     if (recordCleared) {
-      this.cleared.set(normalize(record.user), { at: new Date(now).toISOString(), job: record.job || null });
+      this.cleared.set(normalize(record.user), {
+        at: new Date(now).toISOString(),
+        job: record.job || null,
+        ...(record.kind === 'revoked' ? { pendingRelogin: true } : {})
+      });
     }
     if (persist) this.commit(previous);
     return true;

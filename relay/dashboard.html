@@ -617,8 +617,10 @@ async function restAction(id,action){
       await postOperation('./rest/remove',{id},'x-confirm-rest');
       setText($('rest-note'),'已清除过期静置记录并清理对应黑洞代理。');
     }else{
-      await postOperation('./rest/release',{id,force},'x-confirm-release');
-      setText($('rest-note'),force?'已强制移出静置区，解除黑洞代理、重新启用并排队重测环境特征。':'已移出静置区，账号将重新参与调度。');
+      const data=await postOperation('./rest/release',{id,force},'x-confirm-release');
+      setText($('rest-note'),data?.pendingRelogin
+        ?'已移出撤回重登池并解除黑洞代理！请现在去 Magpie 重新登录，重登恢复前不会被再次拉回，重登后自动测环境特征。'
+        :(force?'已强制移出静置区，解除黑洞代理、重新启用并排队重测环境特征。':'已移出静置区，账号将重新参与调度。'));
     }
     await refresh();
   }catch(error){
@@ -628,10 +630,12 @@ async function restAction(id,action){
     renderRest(latest);
   }
 }
-function askForceRelease(id, email, leftHours){
+function askForceRelease(id, email, leftHours, kind){
   if(busyRestIds.has(id))return;
   pendingForceId=id;
-  setText($('rest-confirm-text'),'确认提前强制移出 '+(email||id)+'？（当前静置剩余约 '+leftHours+' 小时）将清除静置记录、解除黑洞代理、重新启用并排队重测环境特征。');
+  setText($('rest-confirm-text'),kind==='revoked'
+    ?'确认提前移出 '+(email||id)+'？（当前冷却剩余约 '+leftHours+' 小时）将解除黑洞代理并暂停自动回拉，方便你立即去 Magpie 重新登录；重登恢复后自动测环境特征。'
+    :'确认提前强制移出 '+(email||id)+'？（当前静置剩余约 '+leftHours+' 小时）将清除静置记录、解除黑洞代理、重新启用并排队重测环境特征。');
   $('rest-confirm').hidden=false;
   $('rest-confirm-cancel').focus();
 }
@@ -759,23 +763,23 @@ function renderRestBucket(list,box,tests,hours,kind){
     const prob=r.probability==null?'—':(100*Number(r.probability)).toFixed(2)+'%';
     const t=latestTest(tests,r.id);
     const status=revoked
-      ?(r.canRelease?'已满 '+hours+' 小时 · 可在 Magpie 重新登录':'撤回重登冷却中 · '+(r.reason||'检测到服务商撤回或登录失效'))
+      ?(r.canRelease?'已满 '+hours+' 小时 · 先点下方移出解除黑洞，再去 Magpie 重新登录':'撤回重登冷却中 · '+(r.reason||'检测到服务商撤回或登录失效')+'（移出解除黑洞后方可重登）')
       :(r.present===false?'Magpie 中已不存在（离开满 '+hours+' 小时将自动清理，也可手动清除）':(r.on?(r.proxyIsolated?'Magpie 强制保留启用，中转已用黑洞代理阻断上游额度刷新':'Magpie 仍启用，黑洞代理待同步！'):(r.proxyIsolated?'已停用且黑洞代理已隔离，静置中':'已停用，静置中')));
     const actionButton=(name,label,extra='')=>'<button data-'+name+'="'+escapeText(r.id)+'"'+extra+(busy||fiberDisconnected?' disabled':'')+'>'+(busy?'处理中…':label)+'</button>';
     const actions=r.present===false
       ?actionButton('remove-rest','清除记录')
       :r.canRelease
-        ?actionButton('release','移出并刷新')
-        :actionButton('force-release','强制移出',' data-email="'+escapeText(r.email||'')+'" data-left="'+escapeText(left)+'"');
+        ?actionButton('release',revoked?'移出并去重登':'移出并刷新')
+        :actionButton('force-release','强制移出',' data-email="'+escapeText(r.email||'')+'" data-left="'+escapeText(left)+'" data-kind="'+escapeText(kind)+'"');
     return '<article class="rest-item"><div class="row between rest-head"><div class="idline"><code>'+escapeText(r.short||String(r.id).slice(0,6))+'</code>'+(r.email?'<span class="email" title="'+escapeText(r.email)+'">'+escapeText(r.email)+'</span>':'')+'</div>'+pill(revoked?'撤回重登':'Luna 降智',revoked?'warn':'bad')+'</div>'+
       '<div class="row quality">'+pill(r.canRelease?'可移出':'冷却中',r.canRelease?'good':'warn')+'<small>剩余 '+(r.canRelease?'0 小时':left+' 小时')+'</small></div>'+
       '<small>'+(revoked?'掉登时间 ':'进入静置 ')+fmt(Date.parse(r.restSince),true)+' · '+(r.canRelease?'已到期':'剩余 '+left+' 小时')+'</small>'+
       '<small>'+(revoked?'原因 '+escapeText(r.reason||'登录失效'):'初始指纹 '+escapeText(r.prediction||'gpt-5.6-luna')+' · 有效 '+num(r.usedOutputs)+' · 任务 '+escapeText(r.job||'—'))+'</small>'+
-      '<small>'+escapeText(status)+(r.canRelease&&r.present!==false?'，可在 Magpie 重新登录后移出并刷新额度':'')+'</small>'+testResultHtml(t)+
+      '<small>'+escapeText(status)+(!revoked&&r.canRelease&&r.present!==false?'，可移出并刷新额度':'')+'</small>'+testResultHtml(t)+
       '<div class="actions">'+actions+'</div></article>';
   }).join('');
   for(const b of box.querySelectorAll('[data-release]'))b.onclick=()=>restAction(b.dataset.release,'release');
-  for(const b of box.querySelectorAll('[data-force-release]'))b.onclick=()=>askForceRelease(b.dataset.forceRelease,b.dataset.email,b.dataset.left);
+  for(const b of box.querySelectorAll('[data-force-release]'))b.onclick=()=>askForceRelease(b.dataset.forceRelease,b.dataset.email,b.dataset.left,b.dataset.kind);
   for(const b of box.querySelectorAll('[data-remove-rest]'))b.onclick=()=>restAction(b.dataset.removeRest,'remove');
 }
 function renderRest(s){

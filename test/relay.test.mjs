@@ -5024,7 +5024,7 @@ test('Revoked pool: CODEX_RELAY_REVOKED_HOURS and dashboard dynamic revokedHours
   const relayHtml = readFileSync(fileURLToPath(new URL('../relay/dashboard.html', import.meta.url)), 'utf8');
   assert.equal(createHash('sha256').update(html).digest('hex'), createHash('sha256').update(relayHtml).digest('hex'));
   assert.match(html, /const revokedHours=s\.revokedRestDurationMs\?Math\.round\(s\.revokedRestDurationMs\/3600000\):5;/);
-  assert.match(html, /'已满 '\+hours\+' 小时 · 可在 Magpie 重新登录'/);
+  assert.match(html, /'已满 '\+hours\+' 小时 · 先点下方移出解除黑洞，再去 Magpie 重新登录'/);
   assert.match(html, /renderRestBucket\(revoked,\$\('revoked-list'\),tests,revokedHours,'revoked'\)/);
 });
 
@@ -5201,5 +5201,82 @@ test('R3 edge cases: Pool.replace migrates reservation by unique user, failedMar
     } finally {
       await new Promise(resolve => server.close(resolve));
     }
+  });
+});
+
+
+test('Revoked pool release deadlock: pendingRelogin prevents immediate re-capture across syncs & restart until healthy login returns', async () => {
+  await withFingerprintRelay(async ({ state, account, id, restart, stats }) => {
+    const refreshed = [];
+    const syncedProxies = [];
+    state.options = {
+      autoTestEnabled: true,
+      refreshAccountQuota: async acc => { refreshed.push(acc.user); },
+      syncRestProxies: async users => {
+        syncedProxies.push([...users]);
+        return { isolatedUsers: [...users] };
+      }
+    };
+    const r1 = await restart();
+
+    // 1. Account enters revoked pool due to expired login
+    state.accounts = [{ ...account, lapsed: true }];
+    state.cards = [makeCard({ user: account.user, readAt: state.now, error: `${account.user}'s sign-in has expired — add the account again to use it` })];
+    await r1.sync();
+    assert.equal(r1.rest.get(id)?.kind, 'revoked');
+    assert.equal(syncedProxies.at(-1).length, 1);
+
+    // 2. User clicks release -> blackhole removed, NO premature quota refresh, pendingRelogin persisted
+    const res = await fetch('http://127.0.0.1:' + r1.server.address().port + '/rest/release', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-confirm-release': '1' },
+      body: JSON.stringify({ id, force: true })
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.released, true);
+    assert.equal(body.kind, 'revoked');
+    assert.equal(body.pendingRelogin, true);
+    assert.equal(body.quotaRefreshed, false);
+    assert.deepEqual(refreshed, []);
+    assert.equal(r1.rest.get(id), null);
+    assert.equal(syncedProxies.at(-1).length, 0);
+    assert.equal(r1.rest.isPendingRelogin(account.user), true);
+
+    // 3. Repeated syncs while STILL lapsed / expired / transient proxy error must NOT re-capture or show quotaErrors
+    await r1.sync();
+    await r1.enforceRest();
+    assert.equal(r1.rest.get(id), null);
+    assert.equal(syncedProxies.at(-1).length, 0);
+    assert.equal((await stats()).quotaErrors, 0);
+    assert.equal(r1.pool.state(r1.pool.entries.get(id)), 'login');
+    assert.equal((await stats()).accounts[0].pendingRelogin, true);
+
+    state.accounts = [{ ...account, lapsed: false }];
+    state.cards = [{ ...makeCard({ user: account.user, readAt: state.now, error: 'connect ECONNREFUSED 127.0.0.1:9' }), windows: [] }];
+    await r1.sync();
+    assert.equal(r1.rest.get(id), null);
+    assert.equal(r1.rest.isPendingRelogin(account.user), true);
+    assert.equal((await stats()).quotaErrors, 0);
+
+    // 4. Persisted pendingRelogin survives relay restart
+    const r2 = await restart();
+    state.accounts = [{ ...account, lapsed: true }];
+    state.cards = [makeCard({ user: account.user, readAt: state.now, error: `${account.user}'s sign-in has expired — add the account again to use it` })];
+    await r2.sync();
+    assert.equal(r2.rest.get(id), null);
+    assert.equal(r2.rest.isPendingRelogin(account.user), true);
+
+    // 5. Once user completes re-login in Magpie (healthy account + valid quota windows), grace clears & account turns ready
+    state.accounts = [{ ...account, lapsed: false }];
+    state.cards = [makeCard({ user: account.user, readAt: state.now })];
+    await r2.sync();
+    assert.equal(r2.rest.isPendingRelogin(account.user), false);
+    assert.equal(r2.pool.state(r2.pool.entries.get(id)), 'ready');
+
+    // 6. A brand-new revocation AFTER recovery is captured cleanly again
+    state.cards = [makeCard({ user: account.user, readAt: state.now, error: `${account.user}'s sign-in was revoked; sign in again` })];
+    await r2.sync();
+    assert.equal(r2.rest.get(id)?.kind, 'revoked');
   });
 });

@@ -674,7 +674,7 @@ export function createRelay({
     });
   }
 
-  async function applyRest(accounts, scan, beforeDrain, revokedUsers = new Map()) {
+  async function applyRest(accounts, scan, beforeDrain, revokedUsers = new Map(), recoveredUsers = new Set()) {
     while (pendingTransaction) await pendingTransaction;
     if (syncRestProxies === syncMagpieRestProxies) {
       const disk = readInitialIsolatedUsers(configDir);
@@ -712,7 +712,7 @@ export function createRelay({
       clearFailedMark(id);
       clearAudioVerifyHold(id);
     }
-    const result = rest.enforce(accounts, nowImpl(), {scan, identities, revokedUsers});
+    const result = rest.enforce(accounts, nowImpl(), {scan, identities, revokedUsers, recoveredUsers});
     for (const id of restIsolationErrors.keys()) {
       if (!rest.records.has(id)) restIsolationErrors.delete(id);
     }
@@ -783,7 +783,7 @@ export function createRelay({
     let restBlockedQuotaCount = 0;
     for (const [user, card] of quotas) {
       if (!card.error && !card.readError) continue;
-      if (blocked.has(user)) restBlockedQuotaCount++;
+      if (blocked.has(user) || rest.isPendingRelogin(user)) restBlockedQuotaCount++;
       else if (active.has(user)) quotaErrors++;
     }
     return { quotaErrors, restBlockedQuotaCount, restTotalCount: rest.records.size };
@@ -797,6 +797,7 @@ export function createRelay({
         if (transientEmpty(accounts)) return;
         const quotas = deduplicateCodexCards(cards);
         const revokedUsers = new Map();
+        const recoveredUsers = new Set();
         for (const account of accounts || []) {
           if (account?.lapsed === true && account.user) revokedUsers.set(normalize(account.user), 'account_lapsed');
         }
@@ -804,7 +805,16 @@ export function createRelay({
           const reason = isLoginRevokedSignal(card?.error) ? card.error : isLoginRevokedSignal(card?.readError) ? card.readError : '';
           if (reason) revokedUsers.set(user, reason);
         }
-        await applyRest(accounts, true, blocked => pool.replace(accounts, quotas, blocked, snapshotSeq), revokedUsers);
+        for (const account of accounts || []) {
+          if (account?.provider !== 'codex' || account?.kind !== 'account' || !account.user || account.lapsed === true) continue;
+          const userKey = normalize(account.user);
+          if (revokedUsers.has(userKey)) continue;
+          const card = quotas.get(userKey);
+          if (card && !card.error && !card.readError && Array.isArray(card.windows) && card.windows.length > 0) {
+            recoveredUsers.add(userKey);
+          }
+        }
+        await applyRest(accounts, true, blocked => pool.replace(accounts, quotas, blocked, snapshotSeq), revokedUsers, recoveredUsers);
         let revoked = false;
         for (const test of tests) {
           if (isPendingJob(test) && pool.reservations.get(test.id) !== test) {
@@ -1553,13 +1563,14 @@ export function createRelay({
         }
         return { record: target, account: entry };
       });
-      const quotaRefreshed = await tryRefreshAccountQuota(record.account);
+      const wasRevoked = record.record.kind === 'revoked';
+      const quotaRefreshed = wasRevoked ? false : await tryRefreshAccountQuota(record.account);
       if (retest) newlyJoinedIds.add(record.record.id);
       await sync();
       if (retest) {
         triggerImmediateNewAccountTest();
       }
-      json(res,200,{released:true,forced:force,id:record.record.id,retestQueued:Boolean(retest),quotaRefreshed});
+      json(res,200,{released:true,forced:force,id:record.record.id,kind:record.record.kind,pendingRelogin:wasRevoked,retestQueued:Boolean(retest),quotaRefreshed});
       return;
     }
     if (route==='/rest/remove' && req.method==='POST') {
@@ -1655,7 +1666,11 @@ export function createRelay({
       stats.omitted = omitted;
       stats.audioRejects = audioRejects;
       stats.audioVerifyHolds = [...audioVerifyHolds.values()].map(hold => ({ id: hold.id, user: hold.user }));
-      for (const account of stats.accounts) account.audioVerifyPending = audioVerifyHolds.has(account.fullId ?? account.id);
+      for (const account of stats.accounts) {
+        const fullId = account.fullId ?? account.id;
+        account.audioVerifyPending = audioVerifyHolds.has(fullId);
+        account.pendingRelogin = Boolean(rest.isPendingRelogin(lastAccounts.get(fullId)?.user || account.email));
+      }
       stats.relayPort = RELAY_PORT;
       stats.available = stats.healthy ? stats.accounts.filter(a => a.state === 'ready').length : 0;
       stats.evaluating=evaluating();
