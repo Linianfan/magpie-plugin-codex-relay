@@ -1,4 +1,4 @@
-# Codex Relay (`magpie-plugin-codex-relay` · `0.2.1`)
+# Codex Relay (`magpie-plugin-codex-relay` · `0.2.2`)
 
 Magpie 本地 Codex 号池中转插件：提供每号单并发调度、常驻光纤实时流向图、自动/手动测降智与续测、音频直通与降智即时拦截，以及基于黑洞代理的 48 小时静置隔离池和 5 小时撤回重登池。
 

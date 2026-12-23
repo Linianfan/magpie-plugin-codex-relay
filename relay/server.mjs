@@ -461,6 +461,9 @@ export function createRelay({
     if (isPendingJob(test)) {
       if (!test.jobId) test.error = 'fingerprint_job_unconfirmed';
       pool.reserve(test);
+      if (test.audioVerify && !isClearedTest(test) && !rest.get(test.id)) {
+        audioVerifyHolds.set(test.id, { id: test.id, user: test.user, pin: null, account: { id: test.id, user: test.user }, started: true });
+      }
     } else if (test.jobId) completedJobs.add(test.jobId);
     if (test.isolationPending && test.roundVerdict?.isLuna && !isClearedTest(test)) {
       const { id, user } = test.isolationPending.id ? test.isolationPending : test;
@@ -486,15 +489,38 @@ export function createRelay({
   let autoTestLastRunAt = 0;
   let autoTestLastTarget = null;
   let autoTestLastError = '';
-  const knownAccountIds = new Set();
+  const knownAccountIds = new Set(
+    !setting.error && Array.isArray(setting.value?.knownAccountIds)
+      ? setting.value.knownAccountIds.filter(id => typeof id === 'string' && /^[a-f0-9]{12}$/.test(id))
+      : []
+  );
   let emptyAccountReads = 0;
-  const newlyJoinedIds = new Set();
+  const newlyJoinedIds = new Set(
+    !setting.error && Array.isArray(setting.value?.newlyJoinedIds)
+      ? setting.value.newlyJoinedIds.filter(id => typeof id === 'string' && /^[a-f0-9]{12}$/.test(id) && !rest.get(id))
+      : []
+  );
   const continuationRounds = new Map();
   let continuationError = '';
   let continuationLoadError = '';
   let continuationTimer;
+  let hasSyncedOnce = knownAccountIds.size > 0;
+  function persistAutoTestState() {
+    if (setting.error) return false;
+    try {
+      writeJsonAtomic(autoTestFile, {
+        enabled: autoTestEnabled,
+        updatedAt: new Date(nowImpl()).toISOString(),
+        knownAccountIds: [...knownAccountIds],
+        newlyJoinedIds: [...newlyJoinedIds]
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   loadContinuations();
-  let hasSyncedOnce = false;
+  recoverPendingContinuations();
   let fingerprintToken = '';
   let adminBytes = 0;
   let inflight = 0;
@@ -669,6 +695,7 @@ export function createRelay({
         await commitRemoval(id);
         await tryRefreshAccountQuota(lastAccounts.get(id) || candidates.find(item => item.id === id)?.account || { id });
         newlyJoinedIds.add(id);
+        persistAutoTestState();
       }
       return true;
     });
@@ -689,7 +716,30 @@ export function createRelay({
       if (nextId === oldId) continue;
       audioVerifyHolds.delete(oldId);
       pool.clearOff(oldId, 'audio_verify');
-      audioVerifyHolds.set(nextId, { ...hold, id: nextId, pin: matches[0].pin, account: matches[0] });
+      const migrated = { ...hold, id: nextId, pin: matches[0].pin, account: matches[0] };
+      audioVerifyHolds.set(nextId, migrated);
+      pool.markOff(nextId, 'audio_verify');
+      if (continuationRounds.has(oldId) && !continuationRounds.has(nextId)) {
+        continuationRounds.set(nextId, continuationRounds.get(oldId));
+        continuationRounds.delete(oldId);
+        saveContinuations();
+      }
+      const oldTimer = audioVerifyTimers.get(oldId);
+      if (oldTimer) {
+        clearTimeout(oldTimer);
+        audioVerifyTimers.delete(oldId);
+        const timer = setTimeout(() => {
+          audioVerifyTimers.delete(nextId);
+          if (closed || !audioVerifyHolds.has(nextId) || testBusy()) return;
+          void startLunaTest(nextId, { audioVerify: true, allowAudioHold: true }).catch(() => fallbackAudioIsolation(nextId));
+        }, continuationDelayMs);
+        audioVerifyTimers.set(nextId, timer);
+        timer.unref?.();
+      } else if (!migrated.started) {
+        const hasPending = tests.some(t => isPendingJob(t) && t.audioVerify &&
+          (t.id === nextId || normalize(t.user) === normalize(migrated.user)));
+        if (!hasPending) queueMicrotask(() => startAudioVerification(nextId));
+      }
     }
     const enabledCount = [...lastAccounts.values()].filter(a => a?.on === true).length;
     // Reconcile a failed verdict before replacing the pool or draining its queue.
@@ -739,24 +789,38 @@ export function createRelay({
   }
   function trackNewAccounts(accounts) {
     const currentIds = new Set();
+    let changed = false;
     for (const account of accounts || []) {
       if (account?.provider !== 'codex' || account?.kind !== 'account' || !account.pin) continue;
       const id = idOf(account.pin);
       currentIds.add(id);
       if (hasSyncedOnce && !knownAccountIds.has(id) && !rest.get(id)) {
-        newlyJoinedIds.add(id);
+        if (!newlyJoinedIds.has(id)) {
+          newlyJoinedIds.add(id);
+          changed = true;
+        }
       }
-      knownAccountIds.add(id);
+      if (!knownAccountIds.has(id)) {
+        knownAccountIds.add(id);
+        changed = true;
+      }
     }
     if (hasSyncedOnce || currentIds.size > 0) {
       for (const id of [...knownAccountIds]) {
-        if (!currentIds.has(id)) knownAccountIds.delete(id);
+        if (!currentIds.has(id)) {
+          knownAccountIds.delete(id);
+          changed = true;
+        }
       }
     }
     hasSyncedOnce = true;
     for (const id of [...newlyJoinedIds]) {
-      if (!currentIds.has(id)) newlyJoinedIds.delete(id);
+      if (!currentIds.has(id)) {
+        newlyJoinedIds.delete(id);
+        changed = true;
+      }
     }
+    if (changed) persistAutoTestState();
   }
   function triggerImmediateNewAccountTest() {
     if (!autoTestEnabled || !newlyJoinedIds.size || testBusy()) return;
@@ -823,6 +887,7 @@ export function createRelay({
           }
         }
         if (revoked || (testsPersistError && !testDispatchLock)) saveTests();
+        if (continuationError && !continuationLoadError) saveContinuations();
         quotaStats = countQuotaErrors(quotas);
         triggerImmediateNewAccountTest();
       }).catch(() => {
@@ -978,6 +1043,63 @@ export function createRelay({
       console.error('Could not load continuations', continuationLoadError);
     }
   }
+  function recoverPendingContinuations(now = nowImpl()) {
+    const latestById = new Map();
+    for (const test of tests) {
+      if (!latestById.has(test.id)) latestById.set(test.id, test);
+    }
+    let recovered = false;
+    for (const [id, latest] of latestById) {
+      if (isPendingJob(latest) || !latest.continuation?.pending) continue;
+      if (continuationRounds.has(id) || rest.get(id) || isClearedTest(latest)) continue;
+      const lastAt = Date.parse(latest.finishedAt || latest.startedAt) || 0;
+      if (!lastAt || now - lastAt > roundTimeoutMs) continue;
+      const maxRuns = Math.min(2, Math.max(1, Number(latest.continuation.attempt) || 1));
+      const matched = [];
+      for (const item of tests) {
+        if (item.id !== id || isPendingJob(item) || isClearedTest(item)) continue;
+        const itemAt = Date.parse(item.finishedAt || item.startedAt) || 0;
+        if (!itemAt || lastAt - itemAt > roundTimeoutMs) break;
+        matched.push(item);
+        if (matched.length >= maxRuns) break;
+      }
+      if (!matched.length) matched.push(latest);
+      matched.reverse();
+      const runs = matched.map(item => ({
+        state: item.state,
+        prediction: item.prediction,
+        usedOutputs: item.usedOutputs,
+        truncatedSamples: item.truncatedSamples,
+        jobId: item.jobId
+      }));
+      if (!runs.some(run => run.jobId === latest.jobId)) {
+        runs[runs.length - 1] = {
+          state: latest.state,
+          prediction: latest.prediction,
+          usedOutputs: latest.usedOutputs,
+          truncatedSamples: latest.truncatedSamples,
+          jobId: latest.jobId
+        };
+      }
+      const startedAt = Date.parse(matched[0].startedAt || latest.startedAt) || lastAt;
+      continuationRounds.set(id, { startedAt, lastAt, nextAt: lastAt + continuationDelayMs, runs });
+      recovered = true;
+      if (latest.audioVerify) {
+        audioVerifyHolds.set(id, { id, user: latest.user, pin: null, account: { id, user: latest.user }, started: true });
+        pool.markOff(id, 'audio_verify');
+        const timer = setTimeout(() => {
+          audioVerifyTimers.delete(id);
+          if (closed || !audioVerifyHolds.has(id) || testBusy()) return;
+          void startLunaTest(id, { audioVerify: true, allowAudioHold: true }).catch(() => fallbackAudioIsolation(id));
+        }, Math.max(0, lastAt + continuationDelayMs - now));
+        audioVerifyTimers.set(id, timer);
+        timer.unref?.();
+      } else if (autoTestEnabled) {
+        scheduleContinuation();
+      }
+    }
+    if (recovered && !continuationLoadError) saveContinuations();
+  }
   function summarizeTest(job, test) {
     const results = Array.isArray(job?.results) ? job.results : [];
     const user = normalize(test.user);
@@ -1109,7 +1231,7 @@ export function createRelay({
             tests.unshift(started);
             saveTests();
           }
-          newlyJoinedIds.delete(found.id);
+          if (newlyJoinedIds.delete(found.id)) persistAutoTestState();
           return started;
         }
         const job = await fingerprintApi('jobs', {
@@ -1133,7 +1255,7 @@ export function createRelay({
           // Keep the pre-POST snapshot and its original deadline until polling expires it.
           test.error = 'fingerprint_job_unconfirmed';
           tests.unshift(test);
-          newlyJoinedIds.delete(found.id);
+          if (newlyJoinedIds.delete(found.id)) persistAutoTestState();
           if (timedOut(error)) throw problem(504, 'relay_timeout');
           throw error;
         }
@@ -1141,14 +1263,14 @@ export function createRelay({
         if (!closed && auto && error?.code !== 'auto_test_ineligible') {
           tests.unshift({ ...test, state: 'failed', creationFailed: true, finishedAt: new Date(nowImpl()).toISOString(),
             error: String(error?.code || error?.message || 'fingerprint_job_failed') });
-          newlyJoinedIds.delete(found.id);
+          if (newlyJoinedIds.delete(found.id)) persistAutoTestState();
           saveTests();
         } else if (staged && !closed && error.code !== 'tests_persist_failed') saveTests();
         if (timedOut(error)) throw problem(504, 'relay_timeout');
         throw error;
       }
       tests.unshift(test);
-      newlyJoinedIds.delete(found.id);
+      if (newlyJoinedIds.delete(found.id)) persistAutoTestState();
       saveTests();
       return test;
     } finally {
@@ -1225,6 +1347,7 @@ export function createRelay({
   function startAudioVerification(id) {
     const hold = audioVerifyHolds.get(id);
     if (!hold || closed) return;
+    hold.started = true;
     if (testBusy()) return void fallbackAudioIsolation(id);
     void startLunaTest(id, { audioVerify: true, allowAudioHold: true }).catch(() => fallbackAudioIsolation(id));
   }
@@ -1236,7 +1359,7 @@ export function createRelay({
     const id = identity.id;
     const account = identity.account || { id, user: identity.user, pin: lease.pin };
     if (!account?.user) return;
-    audioVerifyHolds.set(id, { id, user: account.user, pin: account.pin || lease.pin, account });
+    audioVerifyHolds.set(id, { id, user: account.user, pin: account.pin || lease.pin, account, started: false });
     pool.markOff(id, 'audio_verify');
     queueMicrotask(() => startAudioVerification(id));
   }
@@ -1301,8 +1424,14 @@ export function createRelay({
       if (completedJobs.size > 400) completedJobs.delete(completedJobs.values().next().value);
     }
     if (test.audioVerify) {
-      const hold = audioVerifyHolds.get(test.id);
-      if (!hold) return;
+      let hold = audioVerifyHolds.get(test.id);
+      if (!hold) {
+        if (rest.get(test.id) || isClearedTest(test)) return;
+        const account = lastAccounts.get(test.id) || { id: test.id, user: test.user };
+        hold = { id: test.id, user: account.user || test.user, pin: account.pin || null, account, started: true };
+        audioVerifyHolds.set(test.id, hold);
+        pool.markOff(test.id, 'audio_verify');
+      }
       if (test.state !== 'completed') {
         fallbackAudioIsolation(test.id, { job: test.jobId, usedOutputs: test.usedOutputs, probability: test.probability });
         return;
@@ -1400,6 +1529,7 @@ export function createRelay({
   async function pollLunaTests() {
     if (closed || testPolling) return;
     if (testsPersistError && !testDispatchLock) saveTests();
+    if (continuationError && !continuationLoadError) saveContinuations();
     const running = tests.filter(isPendingJob);
     if (!running.length) return;
     testPolling = true;
@@ -1485,8 +1615,15 @@ export function createRelay({
       const userLower = normalize(account.user);
       // Also block selection while an earlier proxy write holds the chain.
       pendingMarks.set(found.id, (pendingMarks.get(found.id) || 0) + 1);
+      let alreadyMarked = false;
       try {
         await restTransaction(async () => {
+          const existing = rest.get(found.id);
+          if (existing && (existing.kind || 'luna') === 'luna' && normalize(existing.user) === userLower &&
+              !rest.lastPersistError && !failedMarks.has(found.id) && isolatedProxyUsers.has(userLower)) {
+            alreadyMarked = true;
+            return;
+          }
           const latestTest = tests.find(t => t.id === found.id || normalize(t.user) === userLower);
           const previous = rest.snapshot();
           const entry = pool.entries.get(found.id);
@@ -1517,7 +1654,7 @@ export function createRelay({
         finishMark(found.id);
       }
       await sync();
-      json(res,200,{marked:true,id:found.id,isolated:isolatedProxyUsers.has(userLower)});
+      json(res,200,{marked:true,alreadyMarked,id:found.id,isolated:isolatedProxyUsers.has(userLower)});
       return;
     }
     if (route==='/test/auto' && req.method==='POST') {
@@ -1525,7 +1662,12 @@ export function createRelay({
       const payload = await getBody(req, { maxBytes: adminBodyLimit });
       if (typeof payload.data?.enabled !== 'boolean') throw problem(400,'invalid_enabled');
       try {
-        writeJsonAtomic(autoTestFile, { enabled: payload.data.enabled, updatedAt: new Date().toISOString() });
+        writeJsonAtomic(autoTestFile, {
+          enabled: payload.data.enabled,
+          updatedAt: new Date().toISOString(),
+          knownAccountIds: [...knownAccountIds],
+          newlyJoinedIds: [...newlyJoinedIds]
+        });
       } catch { throw problem(503, 'auto_test_persist_failed'); }
       setting.error = '';
       autoTestEnabled = payload.data.enabled;
@@ -1565,7 +1707,10 @@ export function createRelay({
       });
       const wasRevoked = record.record.kind === 'revoked';
       const quotaRefreshed = wasRevoked ? false : await tryRefreshAccountQuota(record.account);
-      if (retest) newlyJoinedIds.add(record.record.id);
+      if (retest) {
+        newlyJoinedIds.add(record.record.id);
+        persistAutoTestState();
+      }
       await sync();
       if (retest) {
         triggerImmediateNewAccountTest();

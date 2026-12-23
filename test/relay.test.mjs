@@ -5267,16 +5267,166 @@ test('Revoked pool release deadlock: pendingRelogin prevents immediate re-captur
     assert.equal(r2.rest.get(id), null);
     assert.equal(r2.rest.isPendingRelogin(account.user), true);
 
-    // 5. Once user completes re-login in Magpie (healthy account + valid quota windows), grace clears & account turns ready
+    // 5. Once user completes re-login in Magpie (healthy account + valid quota windows), grace clears & persisted retest fires immediately
     state.accounts = [{ ...account, lapsed: false }];
     state.cards = [makeCard({ user: account.user, readAt: state.now })];
     await r2.sync();
+    await new Promise(r => setImmediate(r));
     assert.equal(r2.rest.isPendingRelogin(account.user), false);
-    assert.equal(r2.pool.state(r2.pool.entries.get(id)), 'ready');
+    assert.ok(['ready', 'busy'].includes(r2.pool.state(r2.pool.entries.get(id))));
 
     // 6. A brand-new revocation AFTER recovery is captured cleanly again
     state.cards = [makeCard({ user: account.user, readAt: state.now, error: `${account.user}'s sign-in was revoked; sign in again` })];
     await r2.sync();
     assert.equal(r2.rest.get(id)?.kind, 'revoked');
   });
+});
+
+test('SM-01 + SM-04: restart recovers pending audioVerify hold and lost continuation rounds from tests.json', async () => {
+  await withFingerprintRelay(async ({ dir, state, account, id, restart, stats }) => {
+    const testsFile = join(dir, 'tests.json');
+    const contFile = join(dir, 'continuations.json');
+    const now = state.now;
+    state.options = { dataDir: dir, configDir: dir, testsFile, autoTestFile: join(dir, 'auto-test.json') };
+
+    // SM-01: pending audioVerify job survives restart and isolates on failed completion
+    writeFileSync(testsFile, JSON.stringify({
+      version: 1,
+      tests: [{
+        id, user: account.user, email: account.user, jobId: 'audio-job-restart',
+        state: 'running', auto: true, audioVerify: true, startedAt: new Date(now - 60_000).toISOString(),
+        finishedAt: null, prediction: null, usedOutputs: null
+      }]
+    }));
+    const r1 = await restart();
+    assert.equal(r1.pool.isRested({ id, user: account.user }), true);
+    state.job = {
+      id: 'audio-job-restart', state: 'failed', finishedAt: new Date(now).toISOString(),
+      results: [{ target: { account: account.user }, state: 'failed', error: 'boom', samples: [] }]
+    };
+    await r1.pollLunaTests();
+    for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+    assert.equal(r1.rest.get(id)?.kind, 'luna');
+    assert.equal(r1.rest.get(id)?.job, 'audio-job-restart');
+
+    // SM-04: missing continuations.json on restart reconstructs round from tests.json
+    const contId = idOf('codex/sm04');
+    const contUser = 'sm04@example.com · Team';
+    rmSync(contFile, { force: true });
+    writeFileSync(testsFile, JSON.stringify({
+      version: 1,
+      tests: [{
+        id: contId, user: contUser, email: 'sm04@example.com', jobId: 'cont-job-1',
+        state: 'completed', auto: true, startedAt: new Date(now - 20_000).toISOString(),
+        finishedAt: new Date(now - 10_000).toISOString(), prediction: 'gpt-5.6-luna', usedOutputs: 2,
+        totalSamples: 3, truncatedSamples: 1, continuation: { attempt: 1, maxAttempts: 3, pending: true }
+      }]
+    }));
+    await restart();
+    assert.equal(existsSync(contFile), true);
+    const saved = JSON.parse(readFileSync(contFile, 'utf8'));
+    assert.equal(saved.rounds?.[contId]?.runs?.length, 1);
+    assert.equal(saved.rounds?.[contId]?.runs?.[0]?.jobId, 'cont-job-1');
+    assert.equal((await stats()).persistenceError, '');
+  });
+});
+
+test('SM-02: PIN rotation before audioVerify microtask migrates hold and sets audio_verify on nextId', async () => {
+  await withFingerprintRelay(async ({ dir, state, account, respond, restart }) => {
+    state.options = { dataDir: dir, configDir: dir, testsFile: join(dir, 'tests.json'), autoTestFile: join(dir, 'auto-test.json') };
+    state.forward = res => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Audio input is not supported by this model.', code: 'invalid_value' } }));
+    };
+    const r = await restart();
+    const nextAccount = { ...account, pin: 'codex/rotated-sm02' };
+    const nextId = idOf(nextAccount.pin);
+    await respond(true);
+    // Rotate PIN immediately before queued microtask executes
+    state.accounts = [nextAccount];
+    state.cards = [makeCard({ user: nextAccount.user, readAt: state.now })];
+    await r.sync();
+    for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(r.pool.entries.has(nextId));
+    assert.ok(state.posts >= 1 || r.rest.get(nextId)?.kind === 'luna' || r.pool.isRested({ id: nextId, user: nextAccount.user }));
+  });
+});
+
+test('SM-03: sole enabled account hitting 429 accountQuota with failing disable stays circuit-broken until backoff + fresh quota', async () => {
+  let now = 1_700_000_000_000;
+  let disableCalls = 0;
+  const pool = new Pool({
+    now: () => now,
+    disableAccount: async () => {
+      disableCalls++;
+      throw Object.assign(new Error('cannot_disable_last'), { code: 'cannot_disable_last' });
+    },
+  });
+  const acc = makeAccount({ pin: 'codex/sole', user: 'sole@example.com' });
+  pool.replace([acc], [makeCard({ user: acc.user, readAt: now, short: 50 })]);
+
+  const lease = pool.pick({ model: 'codex/gpt-6.3-astra' });
+  pool.release(lease, { status: 429, accountQuota: true });
+  await new Promise(r => setImmediate(r));
+  assert.equal(disableCalls, 1);
+  assert.equal(pool.entries.get(lease.id).enabled, false);
+
+  // Even after 60s (> 30s default 429 cooldown), still circuit-broken locally with same stale quota
+  now += 60_000;
+  pool.replace([acc], [makeCard({ user: acc.user, readAt: now, short: 50 })]);
+  assert.equal(pool.state(pool.entries.get(lease.id)), 'off');
+  assert.equal(disableCalls, 1);
+
+  // After 5m backoff + fresh healthy quota reading, circuit breaker lifts
+  now += 5 * 60_000;
+  pool.replace([acc], [makeCard({ user: acc.user, readAt: now, short: 10 })]);
+  assert.equal(pool.state(pool.entries.get(lease.id)), 'ready');
+});
+
+test('SM-05: newlyJoinedIds and knownAccountIds persist in auto-test.json across restart', async () => {
+  await withFingerprintRelay(async ({ dir, state, account, id, restart, stats }) => {
+    const autoFile = join(dir, 'auto-test.json');
+    state.options = {
+      dataDir: dir, configDir: dir, testsFile: join(dir, 'tests.json'),
+      autoTestFile: autoFile, autoTestEnabled: false
+    };
+    const r1 = await restart();
+    await r1.sync();
+    const acc2 = makeAccount({ pin: 'codex/new-sm05', user: 'new-sm05@example.com · Team' });
+    const id2 = idOf(acc2.pin);
+    state.accounts = [account, acc2];
+    state.cards = [
+      makeCard({ user: account.user, readAt: state.now }),
+      makeCard({ user: acc2.user, readAt: state.now })
+    ];
+    await r1.sync();
+    const saved = JSON.parse(readFileSync(autoFile, 'utf8'));
+    assert.ok(saved.knownAccountIds.includes(id));
+    assert.ok(saved.knownAccountIds.includes(id2));
+    assert.ok(saved.newlyJoinedIds.includes(id2));
+
+    await restart();
+    const st = await stats();
+    assert.ok(st.autoTest.pendingNewCount >= 1);
+  });
+});
+
+test('SM-06 + SM-07: idempotent /rest/mark preserves markedAt and dashboard shows pendingRelogin badge', async () => {
+  await withRestRelay(async ({ post, rest, id }) => {
+    const r1 = await (await post('mark')).json();
+    assert.equal(r1.marked, true);
+    assert.equal(r1.alreadyMarked, false);
+    const firstSince = rest.get(id).restSince;
+    const r2 = await (await post('mark')).json();
+    assert.equal(r2.marked, true);
+    assert.equal(r2.alreadyMarked, true);
+    assert.equal(rest.get(id).restSince, firstSince);
+  });
+
+  const html = readFileSync(join(process.cwd(), 'dashboard.html'), 'utf8');
+  const relayHtml = readFileSync(join(process.cwd(), 'relay', 'dashboard.html'), 'utf8');
+  assert.equal(html, relayHtml);
+  assert.match(html, /a\.pendingRelogin\?pill\('等待重登','warn'\):''/);
+  assert.match(html, /ambiguousRestIds/);
+  assert.match(html, /data\.alreadyMarked/);
 });

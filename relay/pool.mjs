@@ -182,6 +182,10 @@ export class Pool {
           disabled.observedOff = Math.max(disabled.observedOff, snapshotSeq);
         } else if (account.enabled && disabled.observedOff && snapshotSeq > disabled.observedOff) {
           this.disabledIds.delete(account.id);
+        } else if (account.enabled && disabled.disableFailed &&
+            this.now() >= disabled.retryAt && account.readAt > disabled.failedAt &&
+            quotaUsage(account) < SOFT_LIMIT) {
+          this.disabledIds.delete(account.id);
         }
       }
       if (blockedIds?.has(account.id) || this.disabledIds.has(account.id)) {
@@ -443,6 +447,21 @@ export class Pool {
         this.drain();
       })
       .catch(error => {
+        const now = this.now();
+        const resetAt = this.entries.get(account.id)?.reset || 0;
+        const retryWait = resetAt > now ? Math.min(60 * MIN, Math.max(5 * MIN, resetAt - now)) : 5 * MIN;
+        this.disabledIds.set(account.id, {
+          disableSeq: this.syncSeq,
+          observedOff: 0,
+          disableFailed: true,
+          failedAt: now,
+          retryAt: now + retryWait
+        });
+        const current = this.entries.get(account.id);
+        if (current) {
+          current.enabled = false;
+          current.reason = 'off';
+        }
         console.error('Magpie account disable failed', account.id.slice(0, 6), status,
           error?.code || error?.message || error);
       })

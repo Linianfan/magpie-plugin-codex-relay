@@ -516,7 +516,7 @@ function drawAccounts(s){
   cursor=item.nextElementSibling;
   const until=a.state==='quota'?a.reset:a.state==='quarantined'?a.qualityUntil:a.state==='cooling'?a.until:0;
   const canDrag=canTest(a,blocked);
-  const key=JSON.stringify([canDrag,fiberColors.get(a.id),warning,soft,a.state,a.email,a.short,a.week,a.assigned,a.ok,a.errors,a.cancelled,a.sticky,a.latency,a.quality,a.qualitySamples,a.missing,a.lastEvidence,until>s.now?until:0,a.modelMismatch,a.conflicts,a.effortMismatches,a.lunaMarked,a.restSince,a.audioVerifyPending]);
+  const key=JSON.stringify([canDrag,fiberColors.get(a.id),warning,soft,a.state,a.email,a.short,a.week,a.assigned,a.ok,a.errors,a.cancelled,a.sticky,a.latency,a.quality,a.qualitySamples,a.missing,a.lastEvidence,until>s.now?until:0,a.modelMismatch,a.conflicts,a.effortMismatches,a.lunaMarked,a.restSince,a.audioVerifyPending,a.pendingRelogin]);
   const changed=item.dataset.stamp!==key;
   if(changed){
    const open=item.querySelector('details')?.open,focus=item.querySelector('summary')===document.activeElement;
@@ -525,7 +525,7 @@ function drawAccounts(s){
    item.className='account '+(Object.hasOwn(labels,a.state)?a.state:'unknown');
    const stateKind=['busy','ready'].includes(a.state)?a.state:a.state==='off'?'':['login','quarantined'].includes(a.state)?'bad':'warn';
    const qualityKind=a.quality==='consistent'?'good':a.quality==='quarantined'?'bad':['review','recheck'].includes(a.quality)?'warn':'';
-   item.innerHTML='<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div><div class="row">'+(a.audioVerifyPending?pill('音频报错复核中','warn'):'')+(a.lunaMarked?pill('Luna 降智','bad'):'')+(a.restSince?pill('静置中','warn'):'')+(quotaWarning(a,warning,soft)?pill('预警','warn'):'')+pill(labels[a.state]||'待确认',stateKind)+'</div></div>'+
+   item.innerHTML='<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div><div class="row">'+(a.audioVerifyPending?pill('音频报错复核中','warn'):'')+(a.pendingRelogin?pill('等待重登','warn'):'')+(a.lunaMarked?pill('Luna 降智','bad'):'')+(a.restSince?pill('静置中','warn'):'')+(quotaWarning(a,warning,soft)?pill('预警','warn'):'')+pill(labels[a.state]||'待确认',stateKind)+'</div></div>'+
    bar('5 小时',a.short,'',warning,soft,a.short===null&&Number.isFinite(a.week)?'无此窗':'—')+bar('7 天',a.week,'week',90,100)+
    '<div class="numbers">'+[['分配',a.assigned],['成功 / 失败',a.ok+' / '+a.errors],['复用',a.sticky],['均耗时',duration(a.latency)]].map(([k,v])=>'<span>'+k+'<b>'+escapeText(v)+'</b></span>').join('')+'</div>'+
    '<div class="row quality">'+pill(qualities[a.quality]||'待更新',qualityKind)+'<small>有效 '+num(a.qualitySamples)+' · 缺失 '+num(a.missing)+' · 错配 '+num(a.modelMismatch)+'</small></div>'+
@@ -572,6 +572,7 @@ function routingSummary(s){
   '额度恢复后可能自动参与调度：'+waiting.map(a=>a.id+(a.reset>s.now?'（预计 '+fmt(a.reset,true)+' 重置）':'')).join('、'):'');
 }
 const busyRestIds = new Set();
+const ambiguousRestIds = new Set();
 let pendingForceId = null;
 const operationTimeoutMs = 30000;
 const timeoutMessage = '操作超时，结果待确认，正在刷新状态…';
@@ -599,8 +600,9 @@ async function postOperation(path, payload, confirmation){
   }
   return data;
 }
-async function operationFailed(note,prefix,error){
+async function operationFailed(note,prefix,error,id){
   if(timedOut(error)){
+    if(id)ambiguousRestIds.add(id);
     setText($(note),timeoutMessage);
     await refresh();
     return;
@@ -608,7 +610,7 @@ async function operationFailed(note,prefix,error){
   setText($(note),prefix+(error.message||'请稍后重试'));
 }
 async function restAction(id,action){
-  if(fiberDisconnected||busyRestIds.has(id))return;
+  if(fiberDisconnected||busyRestIds.has(id)||ambiguousRestIds.has(id))return;
   busyRestIds.add(id);
   const force=action==='force',remove=action==='remove';
   try{
@@ -624,7 +626,7 @@ async function restAction(id,action){
     }
     await refresh();
   }catch(error){
-    await operationFailed('rest-note',remove?'清除失败：':force?'强制移出失败：':'移出失败：',error);
+    await operationFailed('rest-note',remove?'清除失败：':force?'强制移出失败：':'移出失败：',error,id);
   }finally{
     busyRestIds.delete(id);
     renderRest(latest);
@@ -704,15 +706,15 @@ async function toggleAutoTest(){
   }
 }
 async function markRest(id){
-  if(fiberDisconnected||busyRestIds.has(id))return;
+  if(fiberDisconnected||busyRestIds.has(id)||ambiguousRestIds.has(id))return;
   busyRestIds.add(id);
   try{
     renderTests(latest);
     const data=await postOperation('./rest/mark',{id},'x-confirm-rest');
-    setText($('rest-note'),data.isolated?'已标降智并锁入静置池与黑洞代理。':'已加入静置池，黑洞代理未隔离，请检查自定义代理或同步状态。');
+    setText($('rest-note'),data.alreadyMarked?'该账号已在静置池中，未重复覆盖记录。':data.isolated?'已标降智并锁入静置池与黑洞代理。':'已加入静置池，黑洞代理未隔离，请检查自定义代理或同步状态。');
     await refresh();
   }catch(error){
-    await operationFailed('luna-note','标降智失败：',error);
+    await operationFailed('luna-note','标降智失败：',error,id);
   }finally{
     busyRestIds.delete(id);
     renderTests(latest);
@@ -734,16 +736,16 @@ function renderTests(s){
  const anyRunning=fingerprintBusy(s),evaluating=evaluationBusy(s);
  const restHours=s.restDurationMs?Math.round(s.restDurationMs/3600000):48;
  setText($('luna-count'),available.length?available.length+' 个未静置账号 · 自动仅测 Magpie 启用且可用号':'暂无未静置账号 · 静置满 '+restHours+' 小时后可移出再测');
- const key=JSON.stringify([fiberDisconnected,anyRunning,evaluating,available.map(a=>[a.id,a.email,a.state,a.active,a.lunaMarked,busyRestIds.has(a.id)]),tests.map(t=>[t.id,t.state,t.prediction,t.probability,t.usedOutputs,t.totalSamples,t.truncatedSamples,t.jobId,t.startedAt,t.finishedAt,t.error,t.continuation,t.roundVerdict])]);
+ const key=JSON.stringify([fiberDisconnected,anyRunning,evaluating,available.map(a=>[a.id,a.email,a.state,a.active,a.lunaMarked,a.pendingRelogin,busyRestIds.has(a.id)||ambiguousRestIds.has(a.id)]),tests.map(t=>[t.id,t.state,t.prediction,t.probability,t.usedOutputs,t.totalSamples,t.truncatedSamples,t.jobId,t.startedAt,t.finishedAt,t.error,t.continuation,t.roundVerdict])]);
  if(box.dataset.key===key)return;box.dataset.key=key;
  if(!available.length){box.innerHTML='<div class="empty">暂无未静置账号，静置满 '+restHours+' 小时后可移出再测</div>';return;}
  box.innerHTML=available.map(a=>{
-  const busy=busyRestIds.has(a.id),t=latestTest(tests,a.id),running=t?.state==='running';
+  const busy=busyRestIds.has(a.id)||ambiguousRestIds.has(a.id),t=latestTest(tests,a.id),running=t?.state==='running';
   const enabled=canTest(a,anyRunning||evaluating);
   const action=running?'测试中…':t?.state==='queued'?'排队中':anyRunning?'等待当前测试':evaluating?'评测进行中':enabled?'测降智':'暂不可测';
   const stateKind=['busy','ready'].includes(a.state)?a.state:a.state==='off'?'':['login','quarantined'].includes(a.state)?'bad':'warn';
   return '<article class="test-card" draggable="'+enabled+'" data-account="'+escapeText(a.id)+'">'+
-   '<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div>'+pill(labels[a.state]||'待确认',stateKind)+'</div>'+
+   '<div class="row between account-head"><div class="idline"><code>'+escapeText(a.id)+'</code>'+(a.email?'<span class="email" title="'+escapeText(a.email)+'">'+escapeText(a.email)+'</span>':'')+'</div><div class="row">'+(a.pendingRelogin?pill('等待重登','warn'):'')+pill(labels[a.state]||'待确认',stateKind)+'</div></div>'+
    '<div class="row quality">'+pill(enabled?'可测试':action,enabled?'good':'warn')+'<small>非静置账号</small></div>'+
    testResultHtml(t)+
    '<div class="actions"><button data-mark-rest="'+escapeText(a.id)+'"'+(busy||fiberDisconnected?' disabled':'')+'>'+(busy?'处理中…':'标降智并静置')+'</button><button data-test="'+escapeText(a.id)+'"'+(!enabled||fiberDisconnected?' disabled':'')+'>'+action+'</button></div></article>';
@@ -754,12 +756,12 @@ function renderTests(s){
 }
 function renderRestBucket(list,box,tests,hours,kind){
   const rows=list.map(({remainingMs,...row})=>({...row,left:Math.ceil(remainingMs / 3600000)}));
-  const key=JSON.stringify([fiberDisconnected,kind,rows,hours,tests,[...busyRestIds].sort()]);
+  const key=JSON.stringify([fiberDisconnected,kind,rows,hours,tests,[...new Set([...busyRestIds,...ambiguousRestIds])].sort()]);
   if(box.dataset.key===key)return;
   box.dataset.key=key;
   if(!list.length){box.innerHTML='<div class="empty">暂无'+(kind==='revoked'?'撤回重登':'静置')+'账号</div>';return;}
   box.innerHTML=rows.map(r=>{
-    const {left}=r,busy=busyRestIds.has(r.id),revoked=kind==='revoked';
+    const {left}=r,busy=busyRestIds.has(r.id)||ambiguousRestIds.has(r.id),revoked=kind==='revoked';
     const prob=r.probability==null?'—':(100*Number(r.probability)).toFixed(2)+'%';
     const t=latestTest(tests,r.id);
     const status=revoked
@@ -973,7 +975,7 @@ async function readStatus(){
   for(const rows of [s.accounts,s.rest,s.tests,s.history]){
    for(const row of rows||[])row.id=row.fullId||row.id;
   }
-  latest=s;fiberDisconnected=false;
+  latest=s;fiberDisconnected=false;ambiguousRestIds.clear();
   if(!document.hidden)render(s);
   connected=true;
   pollDelay=2500;
